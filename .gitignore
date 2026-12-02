@@ -1,0 +1,49 @@
+# VMS install media, compilers, and disk images: Charles's own licensed
+# media, multi-GB, never redistributed. See docs/handoff-memo.md and
+# CLAUDE.md for how to obtain/rebuild these.
+/data/
+/iso/
+/mkisofs/
+
+# Old simh/simh binaries (wrong licence - see CLAUDE.md) and the VMS
+# PAK/licence-generation scripts this project stays out of entirely.
+/bin/
+
+# Downloaded third-party kits (GPL, but large, old binaries - documented
+# in probes/longlong/RESULTS.md with their download URL and sha256
+# instead of vendored).
+/kits/
+
+# Open SIMH source: an unmodified upstream clone, not vendored here.
+# CLAUDE.md records the exact commit this project builds against.
+/open-simh/
+
+# The MicroVAX 3900 working disks, snapshots, NVRAM and SIMH's own
+# per-session scratch files: large, derived from licensed install media,
+# and fully reproducible from a snapshot/reset per CLAUDE.md.
+/mv3900/disks/
+/mv3900/snapshots/
+/mv3900/nvram.bin
+/mv3900/*.temporary_log
+
+# vaxctl runtime state
+/run/
+/log/
+
+# Python bytecode cache
+__pycache__/
+*.pyc
+
+# Proprietary DEC/HP header extracted from SYS$LIBRARY:DECC$RTLDEF.TLB for
+# local reference only - not ours to redistribute.
+probes/longlong/vms-inttypes.h
+
+# Pristine copies of DEC-shipped VMS startup scripts, kept locally as a
+# diff reference only - not republishing the stock OS templates verbatim.
+# (vmsconf/*.com, our edited versions with the diff visible in git history
+# from here on, stay tracked.)
+vmsconf/*.orig
+
+# Convenience local copy of the handoff memo at the repo root (its
+# original filename/em-dash); docs/handoff-memo.md is the tracked copy.
+/VAX VMS emulation project*.md

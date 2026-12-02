@@ -1,0 +1,1769 @@
+#!/usr/bin/env python3
+"""vaxctl - drive an Open SIMH VAX from the shell (built for Claude Code).
+
+A small daemon owns the SIMH process and holds the OPA0 telnet console open
+between calls; the CLI talks to it over a Unix socket in ../run/.
+
+  vaxctl start [--adopt] [--no-wait]   launch SIMH (or adopt a running one), boot, log in
+  vaxctl status [--json]               daemon / simulator / console state
+  vaxctl run "DCL" [--timeout N]       run a command, print clean output, exit by VMS status
+  vaxctl send "TEXT" [--until RE]      raw line for menus and prompts (TCPIP$CONFIG etc.)
+  vaxctl interrupt                     Ctrl-Y the current image
+  vaxctl login                         log in using ~/.config/vaxctl/credentials
+  vaxctl sync-time                     set VMS TDF and time from the host clock
+  vaxctl release                       drop the console so a human can telnet to it
+  vaxctl sim "SIMH CMD"                command on the SIMH remote console (port 4242)
+  vaxctl log [-n N] [-f]               show the console log
+  vaxctl stop [--force]                VMS SHUTDOWN, then quit SIMH (--force: no shutdown, plug-pull)
+
+  vaxctl wait [--timeout N]            block until the boot sequence has finished
+  vaxctl put LOCAL ['VMS:[DIR]NAME']   upload via FTP/lftp (ASCII for text extensions)
+  vaxctl get 'VMS:[DIR]NAME' [LOCAL]   download via FTP/lftp
+  vaxctl snapshot NAME [--note ..]     clean stop, reflink-copy disks+NVRAM, restart
+  vaxctl reset [NAME] [--force]        stop (--force: no shutdown), restore snapshot (default base), start
+  vaxctl snapshots                     list snapshots
+
+Read-only web monitor (started by the daemon): http://127.0.0.1:8023/
+live console, status (incl. SIMH CPU/RSS), vaxctl activity (incl. put/get file
+transfers, reported best-effort even though they bypass the daemon), daemon
+log. It has no route that writes to the VAX and binds to localhost only.
+
+Exit codes for run: 0 VMS success/info, 2 VMS warning/error/fatal, 124 timeout,
+3 vaxctl/daemon/console-state error.
+
+Credentials (optional, for unattended login): ~/.config/vaxctl/credentials,
+mode 0600, two lines:  username=SYSTEM  /  password=...
+vaxctl never retries a failed login, to avoid tripping VMS break-in evasion.
+"""
+import argparse, collections, datetime, http.server, json, os, random, re, signal
+import shutil, socket, socketserver, subprocess, sys, threading, time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+CFG = {
+    "machine_dir": os.path.join(ROOT, "mv3900"),
+    "simh": os.path.join(ROOT, "open-simh", "BIN", "microvax3900"),
+    "ini": "mv3900.ini",
+    "console_port": 2323,
+    "remote_port": 4242,
+    "boot_device": "DUA0",
+    "run_dir": os.path.join(ROOT, "run"),
+    "log_dir": os.path.join(ROOT, "log"),
+    "creds": os.path.expanduser("~/.config/vaxctl/credentials"),
+    "monitor_host": "127.0.0.1",     # read-only web monitor; localhost only
+    "monitor_port": 8023,
+}
+SOCK = os.path.join(CFG["run_dir"], "vaxctl.sock")
+DAEMON_PID = os.path.join(CFG["run_dir"], "vaxctl.pid")
+SIMH_PID = os.path.join(CFG["run_dir"], "simh.pid")
+CONSOLE_LOG = os.path.join(CFG["log_dir"], "vaxctl-console.log")
+DAEMON_LOG = os.path.join(CFG["log_dir"], "vaxctl-daemon.log")
+
+PROMPT = "vaxctl$ "
+PROMPT_RE = re.compile(r"\nvaxctl\$ $")
+STATE_RES = [
+    ("dcl", re.compile(r"(^|\n)vaxctl\$ $")),
+    ("dcl_plain", re.compile(r"(^|\n)\s*\$ $")),
+    ("password", re.compile(r"([Pp]assword|Verification): ?$")),
+    ("username", re.compile(r"Username: ?$")),
+    ("device", re.compile(r"Device\? \[[^\]\n]*\]: ?$")),
+    ("rom", re.compile(r"(^|\n)>>> ?$")),
+]
+ANY_STATE_RE = re.compile("|".join("(?:%s)" % r.pattern for _, r in STATE_RES))
+SEVERITY = {0: "warning", 1: "success", 2: "error", 3: "info", 4: "fatal"}
+
+ESC_RE = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()*+][0-9A-Za-z]|\x1b[=>78cDEHMNOZ]"
+                    rb"|\x9b[0-9;?]*[@-~]")
+
+
+def clean(b):
+    b = ESC_RE.sub(b"", b)
+    for c in (b"\r", b"\x00", b"\x07"):
+        b = b.replace(c, b"")
+    return b.decode("latin-1")
+
+
+def ts():
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+class EventBus:
+    """In-memory feed for the read-only web monitor.
+
+    Console output, daemon log lines, boot-stage changes and vaxctl operations
+    are appended as events; the monitor streams them. Status snapshots are kept
+    separately (latest only) so they don't push history out of the ring."""
+    CONSOLE_TAIL = 96 * 1024
+
+    def __init__(self, maxev=3000):
+        self.events = collections.deque(maxlen=maxev)
+        self.seq = 0
+        self.console_tail = ""
+        self.status = {}
+        self.status_seq = 0
+        self.cv = threading.Condition()
+
+    def emit(self, kind, **data):
+        with self.cv:
+            self.seq += 1
+            ev = {"id": self.seq, "t": time.time(), "kind": kind, **data}
+            self.events.append(ev)
+            if kind == "console":
+                self.console_tail = (self.console_tail + data["text"])[-self.CONSOLE_TAIL:]
+            self.cv.notify_all()
+            return self.seq
+
+    def set_status(self, st):
+        with self.cv:
+            self.status = st
+            self.status_seq += 1
+            self.cv.notify_all()
+
+    def snapshot(self):
+        with self.cv:
+            ops = [e for e in self.events if e["kind"] in ("op_start", "op_end")][-200:]
+            logs = [e for e in self.events if e["kind"] in ("log", "boot")][-200:]
+            return {"seq": self.seq, "console": self.console_tail, "ops": ops,
+                    "logs": logs, "status": self.status}
+
+    def wait(self, last_seq, last_status_seq, timeout):
+        with self.cv:
+            if self.seq == last_seq and self.status_seq == last_status_seq:
+                self.cv.wait(timeout)
+            evs = [e for e in self.events if e["id"] > last_seq]
+            return evs, self.seq, self.status_seq, self.status
+
+
+BUS = EventBus()
+
+
+def dlog(msg):
+    print(f"{ts()} {msg}", flush=True)
+    BUS.emit("log", msg=msg)
+
+
+# --------------------------------------------------------------------------
+# Telnet console
+# --------------------------------------------------------------------------
+class IacStripper:
+    """Remove telnet IAC sequences from a stream, across recv() boundaries."""
+    def __init__(self):
+        self.pend = b""
+
+    def feed(self, data):
+        b, self.pend = self.pend + data, b""
+        out, i, n = bytearray(), 0, len(b)
+        while i < n:
+            c = b[i]
+            if c != 255:
+                out.append(c); i += 1; continue
+            if i + 1 >= n:
+                self.pend = b[i:]; break
+            c2 = b[i + 1]
+            if c2 == 255:
+                out.append(255); i += 2
+            elif c2 in (251, 252, 253, 254):
+                if i + 2 >= n:
+                    self.pend = b[i:]; break
+                i += 3
+            elif c2 == 250:
+                j = b.find(b"\xff\xf0", i + 2)
+                if j < 0:
+                    self.pend = b[i:]; break
+                i = j + 2
+            else:
+                i += 2
+        return bytes(out)
+
+
+class Console:
+    MAXBUF, KEEP = 4 << 20, 1 << 20
+
+    def __init__(self, port):
+        self.port = port
+        self.buf = bytearray()
+        self.base = 0            # absolute offset of buf[0]
+        self.cv = threading.Condition()
+        self.sock = None
+        self.alive = False
+        self.log = open(CONSOLE_LOG, "ab", buffering=0)
+
+    def connect(self, timeout=30):
+        deadline, last = time.time() + timeout, None
+        while time.time() < deadline:
+            try:
+                sk = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+                break
+            except OSError as e:
+                last = e; time.sleep(0.5)
+        else:
+            raise RuntimeError(f"cannot connect to console port {self.port}: {last}")
+        sk.settimeout(None)
+        self.sock, self.strip, self.alive = sk, IacStripper(), True
+        start = self.mark()
+        threading.Thread(target=self._reader, args=(sk,), daemon=True).start()
+        # let the buffered-console replay arrive, and detect "busy"
+        self.wait_quiet(start, quiet=1.0, timeout=5)
+        with self.cv:
+            tail = clean(bytes(self.buf[max(0, start - self.base):]))
+        if "All connections busy" in tail or not self.alive:
+            self.close()
+            raise RuntimeError("console is busy: someone else is connected to port "
+                               f"{self.port} (close that telnet session first)")
+        self.log.write(f"\n==== vaxctl connected {ts()} ====\n".encode())
+
+    def close(self):
+        if self.sock:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.sock.close()
+        self.sock, self.alive = None, False
+
+    def _reader(self, sk):
+        while True:
+            try:
+                d = sk.recv(65536)
+            except OSError:
+                d = b""
+            if not d:
+                break
+            d = self.strip.feed(d)
+            if not d:
+                continue
+            text = clean(d)
+            self.log.write(text.encode("latin-1"))
+            if text:
+                BUS.emit("console", text=text)
+            with self.cv:
+                self.buf += d
+                if len(self.buf) > self.MAXBUF:
+                    cut = len(self.buf) - self.KEEP
+                    del self.buf[:cut]
+                    self.base += cut
+                self.cv.notify_all()
+        with self.cv:
+            if self.sock is sk:
+                self.alive = False
+            self.cv.notify_all()
+
+    def mark(self):
+        with self.cv:
+            return self.base + len(self.buf)
+
+    def text_since(self, start):
+        with self.cv:
+            return clean(bytes(self.buf[max(0, start - self.base):]))
+
+    def send(self, data):
+        if not self.alive:
+            raise RuntimeError("console not connected")
+        if isinstance(data, str):
+            data = data.encode("latin-1")
+        self.sock.sendall(data)
+
+    def wait_for(self, regex, start, timeout):
+        end = time.time() + timeout
+        with self.cv:
+            while True:
+                text = clean(bytes(self.buf[max(0, start - self.base):]))
+                m = regex.search(text)
+                if m or not self.alive:
+                    return m, text
+                rem = end - time.time()
+                if rem <= 0:
+                    return None, text
+                self.cv.wait(min(rem, 1.0))
+
+    def wait_quiet(self, start, quiet, timeout, regex=None):
+        end = time.time() + timeout
+        with self.cv:
+            last_len, last_t = None, time.time()
+            while True:
+                n = len(self.buf)
+                if n != last_len:
+                    last_len, last_t = n, time.time()
+                text = clean(bytes(self.buf[max(0, start - self.base):]))
+                if regex is not None:
+                    m = regex.search(text)
+                    if m:
+                        return m, text
+                if text and time.time() - last_t >= quiet:
+                    return None, text
+                if not self.alive or time.time() >= end:
+                    return None, text
+                self.cv.wait(0.25)
+
+    def tail_state(self):
+        with self.cv:
+            tail = clean(bytes(self.buf[-600:]))
+        for name, r in STATE_RES:
+            if r.search(tail):
+                return name
+        return None
+
+
+# --------------------------------------------------------------------------
+# Daemon
+# --------------------------------------------------------------------------
+class VaxError(Exception):
+    pass
+
+
+class Daemon:
+    def __init__(self, adopt):
+        self.adopt = adopt
+        self.proc = None
+        self.con = Console(CFG["console_port"])
+        self.lock = threading.RLock()
+        self.ready = threading.Event()
+        self._boot_msg = None
+        self.boot_msg = "booting"
+        self.pstats = ProcStats()
+        self.session_init = False
+        self.released = False
+        self.started = time.time()
+        self.server = None
+        self.exiting = False
+
+    @property
+    def boot_msg(self):
+        return self._boot_msg
+
+    @boot_msg.setter
+    def boot_msg(self, v):
+        if v != self._boot_msg:
+            self._boot_msg = v
+            BUS.emit("boot", msg=v)
+
+    def sim_pid(self):
+        if self.proc is not None:
+            return self.proc.pid if self.proc.poll() is None else None
+        return find_sim_pid()
+
+    def status_ticker(self, every=2.0):
+        """Publish a status snapshot (incl. host-side SIMH CPU/RSS) for the monitor.
+        Reads only daemon state and /proc: nothing is sent to the VAX."""
+        while True:
+            try:
+                st = self.status()
+                st.update(self.pstats.sample(self.sim_pid()))
+                BUS.set_status(st)
+            except Exception as e:
+                print(f"{ts()} status ticker: {e!r}", flush=True)
+            time.sleep(every)
+
+    # ---- simulator -------------------------------------------------------
+    def launch(self):
+        if port_open(CFG["console_port"]):
+            raise VaxError(f"something is already listening on {CFG['console_port']}; "
+                           "use 'vaxctl start --adopt' to take over a running VAX")
+        # SIMH doesn't set SO_REUSEADDR: right after a stop the ports can still be
+        # held in TIME_WAIT, so wait until they can really be bound.
+        for port in (CFG["console_port"], CFG["remote_port"]):
+            if not wait_bindable(port, 120):
+                raise VaxError(f"port {port} is still in use after 120s; not launching")
+        out = open(os.path.join(CFG["log_dir"], "simh-stdout.log"), "ab")
+        self.proc = subprocess.Popen(
+            [CFG["simh"], CFG["ini"]], cwd=CFG["machine_dir"],
+            stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT,
+            start_new_session=True)
+        with open(SIMH_PID, "w") as f:
+            f.write(str(self.proc.pid))
+        dlog(f"launched SIMH pid {self.proc.pid}")
+        threading.Thread(target=self._watch_proc, daemon=True).start()
+
+    def _watch_proc(self):
+        rc = self.proc.wait()
+        dlog(f"SIMH exited rc={rc}")
+        self.boot_msg = f"simulator exited (rc={rc})"
+        self.ready.set()
+        if not self.exiting:
+            threading.Thread(target=self.shutdown_server, daemon=True).start()
+
+    def sim_running(self):
+        if self.proc is not None:
+            return self.proc.poll() is None
+        return port_open(CFG["console_port"])
+
+    def quit_sim(self, hard=False):
+        """Make SIMH exit. hard=True for a running VAX (no VMS shutdown)."""
+        pid = self.sim_pid()
+        writer = self.proc.stdin if self.proc is not None else None
+        quit_simh(pid, writer, hard)
+
+    # ---- console state ---------------------------------------------------
+    def ensure_connected(self):
+        if not self.con.alive:
+            self.con.connect()
+            self.released = False
+            self.session_init = self.con.tail_state() == "dcl"
+
+    def probe(self):
+        """Return the console state, sending a bare Return only when it is safe."""
+        self.ensure_connected()
+        st = self.con.tail_state()
+        if st == "password":
+            return st            # never press Return at a Password: prompt
+        if st is None:
+            m = self.con.mark()
+            self.con.send("\r")
+            mt, _ = self.con.wait_for(ANY_STATE_RE, m, 8)
+            st = self.con.tail_state()
+        return st
+
+    def ensure_dcl(self, autologin=True):
+        st = self.probe()
+        if st in ("username",) and autologin and creds_available():
+            self.login()
+            st = self.probe()
+        if st == "dcl":
+            self.session_init = True
+            return
+        if st == "dcl_plain":
+            self.init_session()
+            return
+        hint = {
+            "username": "not logged in: create ~/.config/vaxctl/credentials, or "
+                        "'vaxctl release' and log in on telnet localhost 2323",
+            "password": "console is at a Password: prompt; finish or abandon that login "
+                        "(it times out on its own)",
+            "device": "ROM is asking for a boot device",
+            "rom": "VAX is at the >>> console prompt (not booted)",
+            None: "console state unknown (a program may be waiting for input; "
+                  "see 'vaxctl log', use 'vaxctl send' or 'vaxctl interrupt')",
+        }[st]
+        raise VaxError(hint)
+
+    def _dcl_line(self, line, timeout=30, prompt=None):
+        """Send one DCL line and wait for a DCL prompt (any style)."""
+        m = self.con.mark()
+        self.con.send(line + "\r")
+        pr = prompt or re.compile(r"(^|\n)(vaxctl\$|\s*\$) $")
+        mt, text = self.con.wait_for(pr, m, timeout)
+        if not mt:
+            raise VaxError(f"no prompt after {line!r}: {text[-300:]!r}")
+        return text
+
+    def init_session(self):
+        self._dcl_line("SET TERMINAL/NOBROADCAST/WIDTH=511/PAGE=0/NOWRAP")
+        self._dcl_line("REPLY/DISABLE")
+        self._dcl_line(f'SET PROMPT="{PROMPT}"', prompt=PROMPT_RE)
+        self.session_init = True
+        dlog("session initialised")
+
+    def login(self):
+        user, pw = read_creds()
+        st = self.probe()
+        if st != "username":
+            raise VaxError(f"cannot log in: console state is {st!r}, not Username:")
+        dlog(f"logging in as {user}")
+        m = self.con.mark()
+        self.con.send(user + "\r")
+        mt, text = self.con.wait_for(re.compile(r"Password: ?$"), m, 20)
+        if not mt:
+            raise VaxError("no Password: prompt after username")
+        m = self.con.mark()
+        self.con.send(pw + "\r")
+        done = re.compile(r"((^|\n)\s*\$ $|authorization failure|Username: ?$|"
+                          r"password has expired|New password:)")
+        mt, text = self.con.wait_for(done, m, 180)
+        if not mt or not re.search(r"(^|\n)\s*\$ $", text):
+            reason = "timed out" if not mt else mt.group(0).strip()
+            if re.search(r"(expired|New password:)", text):
+                self.con.send(b"\x19")      # abort the login; never set a password
+                reason += " - login aborted with Ctrl-Y; set a new password by hand"
+            raise VaxError(f"login failed ({reason}); not retrying. Check credentials, "
+                           "and SHOW INTRUSION on the VAX if logins start being refused")
+        dlog("logged in")
+        self.init_session()
+
+    # ---- operations ------------------------------------------------------
+    def run(self, cmd, timeout):
+        self.ensure_dcl()
+        m = self.con.mark()
+        self.con.send(cmd + "\r")
+        mt, text = self.con.wait_for(PROMPT_RE, m, timeout)
+        if not mt:
+            return {"ok": False, "status": "TIMEOUT", "output": strip_echo(text, cmd),
+                    "state": self.con.tail_state(),
+                    "hint": "command still running or waiting for input: "
+                            "'vaxctl send' to answer, 'vaxctl interrupt' to abort"}
+        out = strip_echo(text[:mt.start()], cmd)
+        nonce = "%06d" % random.randrange(10 ** 6)
+        m2 = self.con.mark()
+        self.con.send(f'WRITE SYS$OUTPUT "<<RC:\'\'$STATUS\':{nonce}>>"\r')
+        mt2, t2 = self.con.wait_for(
+            re.compile(r"<<RC:(%X[0-9A-Fa-f]{8}):" + nonce + r">>\n(.|\n)*vaxctl\$ $"), m2, 30)
+        if not mt2:
+            return {"ok": False, "status": "NOSTATUS", "output": out}
+        st = mt2.group(1).upper()
+        val = int(st[2:], 16)
+        sev = SEVERITY.get(val & 7, "?")
+        return {"ok": bool(val & 1), "status": st, "severity": sev, "output": out}
+
+    def send_raw(self, text, until, quiet, timeout, cr=True):
+        self.ensure_connected()
+        m = self.con.mark()
+        self.con.send(text + ("\r" if cr else ""))
+        rx = re.compile(until) if until else None
+        mt, out = self.con.wait_quiet(m, quiet, timeout, rx)
+        if text and out.startswith(text):
+            out = out[len(text):]
+        return {"ok": True, "matched": bool(mt) if rx else None, "output": out,
+                "state": self.con.tail_state()}
+
+    def interrupt(self):
+        self.ensure_connected()
+        m = self.con.mark()
+        self.con.send(b"\x19")
+        mt, text = self.con.wait_for(re.compile(r"(^|\n)(vaxctl\$|\s*\$) $"), m, 15)
+        return {"ok": bool(mt), "output": text, "state": self.con.tail_state()}
+
+    def expect_steps(self, steps, timeout=60):
+        """steps: list of (send_text, regex_to_wait_for)."""
+        log = []
+        for text, rx in steps:
+            m = self.con.mark()
+            self.con.send(text + "\r")
+            mt, out = self.con.wait_for(re.compile(rx), m, timeout)
+            log.append(out)
+            if not mt:
+                raise VaxError(f"expected /{rx}/ after {text!r}, got: {out[-300:]!r}")
+        return "".join(log)
+
+    def sync_time(self):
+        self.ensure_dcl()
+        r = self.run('WRITE SYS$OUTPUT F$TRNLNM("SYS$TIMEZONE_DIFFERENTIAL")', 30)
+        try:
+            vms_tdf = int(r["output"].strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            raise VaxError(f"could not read VMS TDF: {r['output']!r}")
+        host_tdf = time.localtime().tm_gmtoff
+        changed_tdf = False
+        if vms_tdf != host_tdf:
+            sign = "-" if host_tdf < 0 else ""
+            h, mnt = divmod(abs(host_tdf) // 60, 60)
+            tdf = f"{sign}{h}:{mnt:02d}"
+            dlog(f"changing VMS TDF {vms_tdf}s -> {tdf}")
+            self.expect_steps([
+                ('@SYS$MANAGER:UTC$TIME_SETUP "" "TDF"', r"option number \[\d\]: ?$"),
+                ("1", r"Time Differential Factor: ?$"),
+                (tdf, r"\[N\]: ?$"),
+                ("N", r"correct\? ?$"),
+                ("Y", PROMPT_RE.pattern),
+            ])
+            changed_tdf = True
+        before = self.run("SHOW TIME", 30)["output"].strip()
+        now = datetime.datetime.now() + datetime.timedelta(seconds=1)
+        stamp = now.strftime("%d-%b-%Y:%H:%M:%S").upper().lstrip("0")
+        r = self.run(f'SET TIME="{stamp}"', 30)
+        if not r["ok"]:
+            raise VaxError(f"SET TIME failed: {r}")
+        after = self.run("SHOW TIME", 30)["output"].strip()
+        return {"ok": True, "tdf_changed": changed_tdf, "host_tdf_seconds": host_tdf,
+                "before": before, "after": after}
+
+    def release(self):
+        self.con.close()
+        self.released = True
+        self.session_init = False
+        return {"ok": True, "message": f"console released: telnet localhost "
+                f"{CFG['console_port']} (Ctrl-] quit, and stay logged in, to hand back)"}
+
+    def status(self):
+        st = None
+        if self.con.alive:
+            st = self.con.tail_state()
+        return {
+            "ok": True,
+            "daemon_pid": os.getpid(),
+            "uptime_s": int(time.time() - self.started),
+            "mode": "adopted" if self.adopt else "launched",
+            "simh_pid": self.proc.pid if self.proc else None,
+            "sim_running": self.sim_running(),
+            "console": "released" if self.released else
+                       ("connected" if self.con.alive else "disconnected"),
+            "console_state": st,
+            "session_initialised": self.session_init,
+            "boot": self.boot_msg,
+            "ready": self.ready.is_set(),
+            "credentials": creds_available(),
+            "console_log": CONSOLE_LOG,
+            "monitor": f"http://{CFG['monitor_host']}:{CFG['monitor_port']}/",
+        }
+
+    def stop(self, force, timeout):
+        msgs = []
+        self.exiting = True     # SIMH may exit on its own mid-stop; reply before shutting down
+        if not force:
+            self.ensure_dcl()
+            dlog("running SHUTDOWN")
+            m = self.con.mark()
+            self.con.send("@SYS$SYSTEM:SHUTDOWN\r")
+            prompt_rx = re.compile(r"(\[[^\]\n]*\]\s*[:?]\s*$|SYSTEM SHUTDOWN COMPLETE)")
+            end = time.time() + timeout
+            while time.time() < end:
+                mt, text = self.con.wait_for(prompt_rx, m, max(1, end - time.time()))
+                if not mt:
+                    raise VaxError("SHUTDOWN did not complete: " + text[-400:])
+                if "SYSTEM SHUTDOWN COMPLETE" in mt.group(0):
+                    msgs.append("VMS shutdown complete")
+                    break
+                m = self.con.mark()
+                self.con.send("\r")       # accept every default (no reboot)
+            time.sleep(3)
+        else:
+            msgs.append("forced: no VMS shutdown")
+        self.exiting = True
+        self.quit_sim(hard=force)
+        if self.sim_running():
+            return {"ok": False, "error": "; ".join(msgs + ["simulator is STILL running "
+                    "(see log/simh-stdout.log)"])}
+        msgs.append("simulator stopped")
+        threading.Thread(target=self.shutdown_server, daemon=True).start()
+        return {"ok": True, "message": "; ".join(msgs)}
+
+    # ---- boot sequence ---------------------------------------------------
+    def boot(self, timeout=900):
+        try:
+            with self.lock:
+                if not self.adopt:
+                    self.boot_msg = "waiting for console/remote ports to be free"
+                    self.launch()
+                    self.boot_msg = "booting"
+                self.con.connect(60)
+                if self.adopt:
+                    st = self.probe()
+                    self.boot_msg = f"adopted; console state {st}"
+                    if st in ("dcl", "dcl_plain", "username"):
+                        self._post_boot(st)
+                    return
+                # Startup ends with the STARTUP job's accounting ("SYSTEM job terminated");
+                # OPA0 shows no Username: until Return is pressed, and audit messages
+                # contain "Username:" fields, so don't key on that.
+                rx = re.compile(r"(Device\? \[[^\]\n]*\]: ?$|(^|\n)>>> ?$|"
+                                r"\n\s*SYSTEM\s+job terminated at)")
+                m = self.con.mark()
+                end = time.time() + timeout
+                while time.time() < end:
+                    mt, text = self.con.wait_for(rx, m, end - time.time())
+                    if not mt:
+                        self.boot_msg = "boot timed out"; return
+                    g = mt.group(0)
+                    m = self.con.mark()
+                    if g.startswith("Device"):
+                        self.boot_msg = f"answering boot device {CFG['boot_device']}"
+                        self.con.send(CFG["boot_device"] + "\r")
+                    elif ">>>" in g:
+                        self.boot_msg = f"booting {CFG['boot_device']} from >>>"
+                        self.con.send(f"BOOT {CFG['boot_device']}\r")
+                    else:
+                        self.boot_msg = "startup complete"
+                        self.con.wait_quiet(m, quiet=3, timeout=60)
+                        st = self.probe()
+                        self._post_boot(st); return
+        except Exception as e:
+            self.boot_msg = f"boot error: {e}"
+            dlog(self.boot_msg)
+        finally:
+            self.ready.set()
+
+    def _post_boot(self, st):
+        if st == "username" and not creds_available():
+            self.boot_msg = "at Username: (no credentials file; log in by hand)"
+            return
+        self.ensure_dcl()
+        r = self.sync_time()
+        self.boot_msg = f"ready; clock {r['after']}"
+
+    # ---- server ----------------------------------------------------------
+    def describe(self, req):
+        """Human-readable detail for the monitor; never includes secrets."""
+        op = req.get("op")
+        if op == "run":
+            return req.get("cmd", "")
+        if op == "send":
+            if self.con.alive and self.con.tail_state() == "password":
+                return "(hidden: sent at a password prompt)"
+            return repr(req.get("text", "")) + (f"  until /{req['until']}/" if req.get("until") else "")
+        if op == "ctrl":
+            return f"Ctrl-{req.get('key', '?').upper()}"
+        if op == "stop":
+            return "--force" if req.get("force") else "SHUTDOWN"
+        return ""
+
+    def handle(self, req):
+        op = req.get("op")
+        if op in ("status", "wait_ready", "note_start", "note_end"):
+            # These two let a process outside the daemon (put/get, which talk
+            # to the VAX directly over FTP and never otherwise touch the
+            # daemon) log a file transfer into the monitor's activity feed.
+            # Bypass the generic op_start/op_end wrapping below, which would
+            # otherwise also wrap "note_start" itself as a fake operation.
+            return self._handle(req)
+        sid = BUS.emit("op_start", op=op, detail=self.describe(req))
+        t0 = time.time()
+        resp = {"ok": False, "error": "internal error"}
+        try:
+            resp = self._handle(req)
+            return resp
+        finally:
+            BUS.emit("op_end", start_id=sid, op=op, ok=bool(resp.get("ok")),
+                     status=resp.get("status"), severity=resp.get("severity"),
+                     error=resp.get("error") or resp.get("hint"),
+                     duration=round(time.time() - t0, 2))
+
+    def _handle(self, req):
+        op = req.get("op")
+        t = float(req.get("timeout", 120))
+        if op == "status":
+            return self.status()
+        if op == "wait_ready":
+            self.ready.wait(t)
+            return {"ok": self.ready.is_set(), "boot": self.boot_msg, **self.status()}
+        if op == "note_start":
+            sid = BUS.emit("op_start", op=req.get("name", "xfer"), detail=req.get("detail", ""))
+            return {"ok": True, "start_id": sid}
+        if op == "note_end":
+            BUS.emit("op_end", start_id=req.get("start_id"), op=req.get("name", "xfer"),
+                     ok=bool(req.get("ok")), severity=req.get("severity"),
+                     error=req.get("error"), duration=req.get("duration"))
+            return {"ok": True}
+        if op == "stop" and req.get("force"):
+            # A forced stop must work even if another operation (or the boot
+            # sequence) is stuck holding the console lock.
+            return self.stop(True, t)
+        if not self.lock.acquire(timeout=t):
+            return {"ok": False, "error": "busy: another vaxctl operation is running"}
+        try:
+            if op == "run":
+                return self.run(req["cmd"], t)
+            if op == "send":
+                return self.send_raw(req.get("text", ""), req.get("until"),
+                                     float(req.get("quiet", 3)), t, req.get("cr", True))
+            if op == "ctrl":
+                self.ensure_connected()
+                self.con.send(bytes([ord(req["key"].upper()) & 0x1F]))
+                m, out = self.con.wait_quiet(self.con.mark(), 2, t)
+                return {"ok": True, "output": out, "state": self.con.tail_state()}
+            if op == "interrupt":
+                return self.interrupt()
+            if op == "login":
+                self.login(); return {"ok": True, "message": "logged in"}
+            if op == "sync_time":
+                return self.sync_time()
+            if op == "release":
+                return self.release()
+            if op == "stop":
+                try:
+                    return self.stop(req.get("force", False), t)
+                except Exception:
+                    if self.sim_running():
+                        self.exiting = False   # stop failed; keep watching the simulator
+                    raise
+            return {"ok": False, "error": f"unknown op {op!r}"}
+        except (VaxError, RuntimeError) as e:
+            return {"ok": False, "error": str(e), "state": self.con.tail_state()}
+        finally:
+            self.lock.release()
+
+    def serve(self):
+        daemon = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                line = self.rfile.readline()
+                if not line.strip():
+                    return              # liveness probe (connect + close)
+                try:
+                    req = json.loads(line)
+                    resp = daemon.handle(req)
+                except Exception as e:      # never kill the daemon on a bad request
+                    dlog(f"request error: {e!r}")
+                    resp = {"ok": False, "error": f"internal: {e!r}"}
+                self.wfile.write(json.dumps(resp).encode() + b"\n")
+
+        class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+            daemon_threads = True
+
+        if os.path.exists(SOCK):
+            os.unlink(SOCK)
+        self.server = Server(SOCK, Handler)
+        os.chmod(SOCK, 0o600)
+        with open(DAEMON_PID, "w") as f:
+            f.write(str(os.getpid()))
+        dlog(f"listening on {SOCK}")
+        self.server.serve_forever()
+
+    def shutdown_server(self):
+        time.sleep(0.5)
+        if self.server:
+            self.server.shutdown()
+
+
+def strip_echo(text, cmd):
+    """Drop the echoed command line and surrounding blank lines."""
+    lines = text.split("\n")
+    if lines and cmd[:20].strip().upper() in lines[0].upper():
+        lines = lines[1:]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(l.rstrip() for l in lines)
+
+
+def find_sim_pid():
+    """PID of a SIMH process running in the machine directory, if any."""
+    exe = os.path.basename(CFG["simh"])
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            cmd = open(f"/proc/{d}/cmdline", "rb").read().split(b"\0")
+            if (cmd and os.path.basename(cmd[0].decode()) == exe
+                    and os.path.realpath(f"/proc/{d}/cwd") == os.path.realpath(CFG["machine_dir"])):
+                return int(d)
+        except OSError:
+            continue
+    return None
+
+
+def quit_simh(pid, stdin_writer=None, hard=False):
+    """Make a SIMH process exit cleanly at the SIMH level (NVRAM saved, files closed).
+
+    SIMH reads commands on stdin only while stopped at sim>. After a VMS SHUTDOWN
+    it stops by itself (halt-loop detection); a running VAX is stopped with SIGTERM,
+    which SIMH handles by dropping to sim>. Then 'exit' on stdin. SIGKILL last."""
+    if not pid or not os.path.exists(f"/proc/{pid}"):
+        return True
+
+    def say_exit():
+        try:
+            if stdin_writer is not None:
+                stdin_writer.write(b"exit\n"); stdin_writer.flush()
+            elif os.readlink(f"/proc/{pid}/fd/0").startswith("pipe:"):
+                with open(f"/proc/{pid}/fd/0", "w") as f:
+                    f.write("exit\n")
+        except OSError as e:
+            dlog(f"stdin exit failed: {e}")
+
+    if not hard:
+        say_exit()
+        if wait_gone(pid, 8):
+            return True
+    dlog(f"SIGTERM to SIMH pid {pid}")
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    if wait_gone(pid, 3):
+        return True
+    say_exit()
+    if wait_gone(pid, 15):
+        return True
+    dlog(f"SIMH pid {pid} still running; SIGKILL")
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    return wait_gone(pid, 5)
+
+
+def wait_gone(pid, timeout):
+    if not pid:
+        return not port_open(CFG["console_port"])
+    end = time.time() + timeout
+    while time.time() < end:
+        if not os.path.exists(f"/proc/{pid}"):
+            return True
+        time.sleep(0.25)
+    return False
+
+
+class ProcStats:
+    """Host-side CPU% and RSS of the SIMH process, from /proc."""
+    def __init__(self):
+        self.prev = None
+        self.tick = os.sysconf("SC_CLK_TCK")
+
+    def sample(self, pid):
+        if not pid:
+            self.prev = None
+            return {"sim_cpu_pct": None, "sim_rss_mb": None}
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+            cpu_ticks = int(fields[11]) + int(fields[12])
+            rss = None
+            with open(f"/proc/{pid}/status") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        rss = round(int(line.split()[1]) / 1024, 1)
+        except (OSError, IndexError, ValueError):
+            return {"sim_cpu_pct": None, "sim_rss_mb": None}
+        now, pct = time.time(), None
+        if self.prev and self.prev[0] == pid and now > self.prev[2]:
+            pct = round(100 * (cpu_ticks - self.prev[1]) / self.tick / (now - self.prev[2]), 1)
+        self.prev = (pid, cpu_ticks, now)
+        return {"sim_cpu_pct": pct, "sim_rss_mb": rss}
+
+
+# --------------------------------------------------------------------------
+# Read-only web monitor
+# --------------------------------------------------------------------------
+class MonitorHandler(http.server.BaseHTTPRequestHandler):
+    """GET only. There is deliberately no route that writes to the VAX."""
+    server_version = "vaxctl-monitor"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, ctype, body):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/index.html"):
+            self._send(200, "text/html; charset=utf-8", MONITOR_HTML.encode())
+        elif path == "/api/status":
+            self._send(200, "application/json", json.dumps(BUS.status).encode())
+        elif path == "/api/events":
+            self.stream()
+        else:
+            self._send(404, "text/plain", b"not found\n")
+
+    def stream(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        try:
+            snap = BUS.snapshot()
+            self._event({"kind": "history", **snap})
+            seq, sseq = snap["seq"], -1
+            last_beat = time.time()
+            while not MONITOR_STOP.is_set():
+                evs, seq2, sseq2, status = BUS.wait(seq, sseq, 2.0)
+                for e in evs:
+                    self._event(e)
+                if sseq2 != sseq:
+                    self._event({"kind": "status", "status": status})
+                seq, sseq = seq2, sseq2
+                if time.time() - last_beat > 15:
+                    self.wfile.write(b": keepalive\n\n"); self.wfile.flush()
+                    last_beat = time.time()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _event(self, ev):
+        self.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+        self.wfile.flush()
+
+
+MONITOR_STOP = threading.Event()
+
+
+def start_monitor():
+    class Server(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+    try:
+        srv = Server((CFG["monitor_host"], CFG["monitor_port"]), MonitorHandler)
+    except OSError as e:
+        dlog(f"web monitor not started on port {CFG['monitor_port']}: {e}")
+        return None
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    dlog(f"web monitor on http://{CFG['monitor_host']}:{CFG['monitor_port']}/")
+    return srv
+
+
+def wait_bindable(port, timeout):
+    end = time.time() + timeout
+    while True:
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            if time.time() >= end:
+                return False
+            time.sleep(1)
+        finally:
+            s.close()
+
+
+def port_open(port):
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
+def remote_cmds(cmds, expect_close=False, timeout=15, multi=False):
+    """Run SIMH commands on the remote console; returns the text output.
+    Single-command mode (default) leaves the VAX running and accepts only a
+    limited command set; multi=True sends ^E first, which stops the simulator
+    and accepts any command (needed for 'exit')."""
+    sk = socket.create_connection(("127.0.0.1", CFG["remote_port"]), timeout=timeout)
+    sk.settimeout(1)
+    sk.settimeout(0.25)
+    strip, buf = IacStripper(), b""
+
+    # The remote console prints "sim> " only once input starts and prints no
+    # prompt after a command's output, so read until the line goes quiet.
+    def read_quiet(quiet=1.5, t=timeout):
+        nonlocal buf
+        end, last = time.time() + t, time.time()
+        while time.time() < end:
+            try:
+                d = sk.recv(65536)
+                if not d:
+                    return False
+                buf += strip.feed(d); last = time.time()
+            except socket.timeout:
+                if time.time() - last >= quiet:
+                    return True
+        return True
+
+    read_quiet(1.0)
+    if multi:
+        sk.sendall(b"\x05")
+        read_quiet(1.0)
+    for c in cmds:
+        sk.sendall(c.encode() + b"\r")
+        if not read_quiet() and expect_close:
+            break
+    sk.close()
+    return clean(buf)
+
+
+def creds_available():
+    try:
+        st = os.stat(CFG["creds"])
+    except OSError:
+        return False
+    return (st.st_mode & 0o077) == 0
+
+
+def read_creds():
+    if not creds_available():
+        raise VaxError(f"no usable credentials file {CFG['creds']} (must exist, mode 0600)")
+    kv = {}
+    with open(CFG["creds"]) as f:
+        for line in f:
+            if "=" in line:
+                k, v = line.rstrip("\n").split("=", 1)
+                kv[k.strip().lower()] = v
+    if "username" not in kv or "password" not in kv:
+        raise VaxError("credentials file needs username= and password= lines")
+    return kv["username"].strip(), kv["password"]
+
+
+def daemon_main(adopt):
+    os.makedirs(CFG["run_dir"], exist_ok=True)
+    d = Daemon(adopt)
+    signal.signal(signal.SIGTERM, lambda *a: threading.Thread(
+        target=d.shutdown_server, daemon=True).start())
+    mon = start_monitor()
+    threading.Thread(target=d.status_ticker, daemon=True).start()
+    threading.Thread(target=d.boot, daemon=True).start()
+    try:
+        d.serve()
+    finally:
+        MONITOR_STOP.set()
+        if mon:
+            mon.shutdown()
+        for p in (SOCK, DAEMON_PID, SIMH_PID):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        dlog("daemon exit")
+
+
+MONITOR_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vaxctl monitor</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --line: #e2e5ea; --text: #1d2330; --muted: #6b7385;
+    --term-bg: #0f1419; --term-fg: #d6dde6; --accent: #2f6fde;
+    --ok: #1f8a4c; --warn: #b7791f; --err: #c53030; --info: #2f6fde; --run: #7c5cd6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0d1016; --panel: #151a22; --line: #252c38; --text: #dfe5ee; --muted: #8b95a7;
+            --term-bg: #080b0f; --term-fg: #cfd8e3; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+         background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 18px;
+           border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 15px; font-weight: 600; margin: 0; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  .spacer { flex: 1; }
+  .badge { font-size: 12px; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .badge.live { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+  .badge.down { color: var(--err); border-color: color-mix(in srgb, var(--err) 40%, transparent); }
+  .ro { font-size: 12px; color: var(--muted); }
+  main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(320px, 1fr);
+         gap: 14px; padding: 14px 18px; }
+  .col { display: flex; flex-direction: column; gap: 14px; min-height: 0; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+            display: flex; flex-direction: column; min-height: 0; }
+  section h2 { font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase;
+               color: var(--muted); margin: 0; padding: 9px 12px; border-bottom: 1px solid var(--line);
+               display: flex; align-items: center; gap: 8px; }
+  #console-sec { flex: 1; }
+  #console { flex: 1; min-height: 0; margin: 0; padding: 10px 12px; overflow: auto;
+             background: var(--term-bg); color: var(--term-fg); border-radius: 0 0 8px 8px;
+             font: 12.5px/1.35 ui-monospace, "SF Mono", Menlo, Consolas, monospace; white-space: pre-wrap;
+             word-break: break-all; }
+  #jump { display: none; margin-left: auto; font: inherit; font-size: 11px; text-transform: none; letter-spacing: 0;
+          border: 1px solid var(--line); background: var(--panel); color: var(--accent); border-radius: 5px;
+          padding: 1px 8px; cursor: pointer; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: 5px 14px; margin: 0; padding: 10px 12px; }
+  dt { color: var(--muted); }
+  dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; background: var(--muted); }
+  .dot.ok { background: var(--ok); } .dot.err { background: var(--err); } .dot.warn { background: var(--warn); }
+  #ops-sec { flex: 1.3; } #log-sec { flex: 1; }
+  .list { overflow: auto; flex: 1; min-height: 0; }
+  .op { display: grid; grid-template-columns: 64px 74px 1fr auto; gap: 8px; padding: 6px 12px;
+        border-bottom: 1px solid var(--line); align-items: baseline; }
+  .op:last-child { border-bottom: none; }
+  .t { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .name { font-weight: 600; font-size: 13px; }
+  .detail { font: 12px ui-monospace, Menlo, Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .err-text { grid-column: 3 / 5; color: var(--err); font-size: 12px; }
+  .chip { font-size: 11.5px; padding: 1px 7px; border-radius: 4px; white-space: nowrap; font-variant-numeric: tabular-nums;
+          border: 1px solid currentColor; }
+  .chip.success, .chip.info { color: var(--ok); } .chip.warning { color: var(--warn); }
+  .chip.error, .chip.fatal, .chip.failed { color: var(--err); } .chip.running { color: var(--run); }
+  .chip.done { color: var(--muted); }
+  .logline { padding: 3px 12px; font-size: 12.5px; border-bottom: 1px solid var(--line); }
+  .logline .t { margin-right: 8px; }
+  .logline.boot { color: var(--accent); }
+  .empty { color: var(--muted); padding: 10px 12px; font-size: 13px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } #console { min-height: 50vh; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>vaxctl monitor</h1>
+  <span class="sub">Open SIMH MicroVAX 3900 · OpenVMS 7.3</span>
+  <span class="spacer"></span>
+  <span class="ro">read-only</span>
+  <span id="conn" class="badge">connecting…</span>
+</header>
+<main>
+  <div class="col">
+    <section id="console-sec">
+      <h2>Console OPA0 <button id="jump" type="button">jump to latest ↓</button></h2>
+      <pre id="console"></pre>
+    </section>
+  </div>
+  <div class="col">
+    <section>
+      <h2>Status</h2>
+      <dl id="status"><dt>waiting for data…</dt><dd></dd></dl>
+    </section>
+    <section id="ops-sec">
+      <h2>vaxctl activity</h2>
+      <div id="ops" class="list"><div class="empty">No operations yet.</div></div>
+    </section>
+    <section id="log-sec">
+      <h2>Daemon log</h2>
+      <div id="logs" class="list"></div>
+    </section>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const con = $("console"), opsEl = $("ops"), logsEl = $("logs");
+const MAX_CONSOLE = 250000;
+let follow = true, ops = new Map();
+
+const fmtT = t => new Date(t * 1000).toLocaleTimeString([], {hour12: false});
+const fmtUp = s => { if (s == null) return "–"; const h = Math.floor(s/3600), m = Math.floor(s%3600/60);
+  return (h ? h + "h " : "") + m + "m " + (s%60) + "s"; };
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls;
+  if (text != null) e.textContent = text; return e; }
+
+// ---- console --------------------------------------------------------------
+function appendConsole(text) {
+  let cur = con.textContent;
+  for (const part of text.split(/(\x08)/)) {
+    if (part === "\x08") cur = cur.slice(0, -1); else cur += part;
+  }
+  if (cur.length > MAX_CONSOLE) cur = cur.slice(-MAX_CONSOLE);
+  con.textContent = cur;
+  if (follow) con.scrollTop = con.scrollHeight;
+}
+con.addEventListener("scroll", () => {
+  follow = con.scrollHeight - con.scrollTop - con.clientHeight < 40;
+  $("jump").style.display = follow ? "none" : "inline-block";
+});
+$("jump").onclick = () => { follow = true; con.scrollTop = con.scrollHeight; $("jump").style.display = "none"; };
+
+// ---- activity -------------------------------------------------------------
+function renderOp(o) {
+  const row = o.row || (o.row = el("div", "op"));
+  row.replaceChildren();
+  row.append(el("span", "t", fmtT(o.t)), el("span", "name", o.op));
+  const d = el("span", "detail", o.detail || ""); d.title = o.detail || ""; row.append(d);
+  let chip;
+  if (!o.end) chip = el("span", "chip running", "running " + Math.round(Date.now()/1000 - o.t) + "s");
+  else {
+    const e = o.end, sev = e.severity || (e.ok ? "done" : "failed");
+    const label = (e.status ? e.status + " " : "") + (e.severity || (e.ok ? "ok" : "failed")) + " · " + e.duration + "s";
+    chip = el("span", "chip " + sev, label);
+  }
+  row.append(chip);
+  if (o.end && o.end.error) row.append(el("span", "err-text", o.end.error));
+  return row;
+}
+function addOpStart(e) {
+  if (opsEl.querySelector(".empty")) opsEl.replaceChildren();
+  const o = {id: e.id, t: e.t, op: e.op, detail: e.detail};
+  ops.set(e.id, o);
+  opsEl.prepend(renderOp(o));
+  while (opsEl.children.length > 300) opsEl.lastChild.remove();
+}
+function addOpEnd(e) {
+  const o = ops.get(e.start_id);
+  if (!o) return;
+  o.end = e; renderOp(o);
+}
+setInterval(() => { for (const o of ops.values()) if (!o.end) renderOp(o); }, 1000);
+
+// ---- daemon log -----------------------------------------------------------
+function addLog(e) {
+  const atBottom = logsEl.scrollHeight - logsEl.scrollTop - logsEl.clientHeight < 30;
+  const line = el("div", "logline" + (e.kind === "boot" ? " boot" : ""));
+  line.append(el("span", "t", fmtT(e.t)), document.createTextNode(e.kind === "boot" ? "boot: " + e.msg : e.msg));
+  logsEl.append(line);
+  while (logsEl.children.length > 400) logsEl.firstChild.remove();
+  if (atBottom) logsEl.scrollTop = logsEl.scrollHeight;
+}
+
+// ---- status ---------------------------------------------------------------
+const STATE_NAMES = {dcl: "DCL prompt (vaxctl session)", dcl_plain: "DCL prompt", username: "login prompt",
+  password: "password prompt", device: "ROM asking for boot device", rom: "ROM console >>>"};
+function renderStatus(s) {
+  if (!s || !Object.keys(s).length) return;
+  const rows = [
+    ["Simulator", s.sim_running ? "running" : "stopped", s.sim_running ? "ok" : "err",
+       s.simh_pid ? "pid " + s.simh_pid : (s.mode === "adopted" ? "adopted" : "")],
+    ["SIMH CPU", s.sim_cpu_pct == null ? "–" : s.sim_cpu_pct + " %"],
+    ["SIMH memory", s.sim_rss_mb == null ? "–" : s.sim_rss_mb + " MB"],
+    ["Console", s.console, s.console === "connected" ? "ok" : "warn"],
+    ["Console state", s.console_state ? (STATE_NAMES[s.console_state] || s.console_state) : "busy / unknown",
+       s.console_state === "dcl" ? "ok" : (s.console_state ? "warn" : "")],
+    ["Boot", s.boot || "–", s.ready ? "ok" : "warn"],
+    ["Credentials", s.credentials ? "usable" : "not available", s.credentials ? "ok" : "warn"],
+    ["Daemon", "pid " + s.daemon_pid + " · up " + fmtUp(s.uptime_s)],
+  ];
+  const dl = $("status"); dl.replaceChildren();
+  for (const [k, v, dot, extra] of rows) {
+    const dd = el("dd");
+    if (dot !== undefined) dd.append(el("span", "dot " + (dot || "")));
+    dd.append(document.createTextNode(v + (extra ? "  (" + extra + ")" : "")));
+    dl.append(el("dt", null, k), dd);
+  }
+}
+
+// ---- stream ---------------------------------------------------------------
+function handle(e) {
+  switch (e.kind) {
+    case "history":
+      con.textContent = ""; appendConsole(e.console || "");
+      ops = new Map(); opsEl.replaceChildren(el("div", "empty", "No operations yet."));
+      const ends = new Map(e.ops.filter(x => x.kind === "op_end").map(x => [x.start_id, x]));
+      for (const x of e.ops) if (x.kind === "op_start") { addOpStart(x); if (ends.has(x.id)) addOpEnd(ends.get(x.id)); }
+      logsEl.replaceChildren(); for (const x of e.logs) addLog(x);
+      renderStatus(e.status); break;
+    case "console": appendConsole(e.text); break;
+    case "op_start": addOpStart(e); break;
+    case "op_end": addOpEnd(e); break;
+    case "log": case "boot": addLog(e); break;
+    case "status": renderStatus(e.status); break;
+  }
+}
+function connect() {
+  const es = new EventSource("/api/events");
+  es.onopen = () => { $("conn").textContent = "live"; $("conn").className = "badge live"; };
+  es.onmessage = m => handle(JSON.parse(m.data));
+  es.onerror = () => { $("conn").textContent = "reconnecting…"; $("conn").className = "badge down"; };
+}
+connect();
+</script>
+</body>
+</html>
+"""
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+# ---- file transfer (FTP through the NAT, via lftp) -------------------------
+TEXT_EXT = {".c", ".h", ".com", ".txt", ".mms", ".mmk", ".opt", ".mar", ".md", ".ini",
+            ".cld", ".msg", ".lis", ".log", ".in", ".cfg", ".conf", ".pub", ".tpu",
+            ".pl", ".py", ".sh", ".mk", ".s", ".lst", ".list", ".csv", ".diff", ".patch"}
+FTP_PORT = 2021
+
+
+def split_vms(spec):
+    """'DUA1:[BUILD]FOO.C;3' -> ('DUA1:[BUILD]', 'FOO.C;3'); 'FOO.C' -> ('', 'FOO.C')."""
+    i = max(spec.rfind("]"), spec.rfind(">"), spec.rfind(":"))
+    return spec[:i + 1], spec[i + 1:]
+
+
+def lftp_quote(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def lftp_run(commands, timeout):
+    """Run lftp commands against the VAX FTP server. The password reaches lftp only
+    through the LFTP_PASSWORD environment variable (never argv or the script)."""
+    try:
+        user, pw = read_creds()
+    except VaxError as e:
+        die(str(e))
+    script = "; ".join([
+        "set cmd:fail-exit yes", "set net:max-retries 2", "set net:timeout 30",
+        "set net:reconnect-interval-base 2", "set ftp:passive-mode yes",
+        "set ftp:fix-pasv-address yes", "set xfer:clobber yes",
+        "set ftp:ssl-allow no",
+        f"open -p {FTP_PORT} --env-password -u {lftp_quote(user)} 127.0.0.1",
+    ] + commands)
+    env = dict(os.environ, LFTP_PASSWORD=pw)
+    try:
+        p = subprocess.run(["lftp", "-c", script], env=env, capture_output=True,
+                           text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        die(f"lftp timed out after {timeout}s", 124)
+    return p.returncode, (p.stdout + p.stderr).strip()
+
+
+def xfer_mode(name, force_ascii, force_binary):
+    if force_ascii:
+        return True
+    if force_binary:
+        return False
+    return os.path.splitext(name.split(";")[0].lower())[1] in TEXT_EXT
+
+
+def cmd_put(a):
+    if not os.path.isfile(a.local):
+        die(f"no such local file: {a.local}")
+    rdir, rname = split_vms(a.remote or "")
+    rname = rname or os.path.basename(a.local).upper()
+    ascii_mode = xfer_mode(rname, a.ascii, a.binary)
+    where = (rdir or "(login directory)") + " " + rname
+    size = os.path.getsize(a.local)
+    cmds = ([f"cd {lftp_quote(rdir)}"] if rdir else []) + [
+        f"put {'-a ' if ascii_mode else ''}{lftp_quote(a.local)} -o {lftp_quote(rname)}"]
+    sid = xfer_note_start("put", f"{a.local} -> {where} "
+                          f"({'ascii' if ascii_mode else 'binary'}, {size} bytes)")
+    t0 = time.time()
+    rc, out = lftp_run(cmds, a.timeout)
+    if rc:
+        xfer_note_end(sid, "put", False, error=f"lftp rc={rc}: {out}", duration=round(time.time() - t0, 2))
+        die(f"put failed (lftp rc={rc}): {out}", 2)
+    xfer_note_end(sid, "put", True, duration=round(time.time() - t0, 2))
+    print(f"vaxctl: put {a.local} -> {where} ({'ascii' if ascii_mode else 'binary'}, "
+          f"{size} bytes)")
+
+
+def cmd_get(a):
+    rdir, rname = split_vms(a.remote)
+    if not rname:
+        die("give a file name, e.g. DUA1:[BUILD]FOO.C")
+    local = a.local or rname.split(";")[0].lower()
+    if os.path.isdir(local):
+        local = os.path.join(local, rname.split(";")[0].lower())
+    ascii_mode = xfer_mode(rname, a.ascii, a.binary)
+    cmds = ([f"cd {lftp_quote(rdir)}"] if rdir else []) + [
+        f"get {'-a ' if ascii_mode else ''}{lftp_quote(rname)} -o {lftp_quote(local)}"]
+    sid = xfer_note_start("get", f"{a.remote} -> {local} "
+                          f"({'ascii' if ascii_mode else 'binary'})")
+    t0 = time.time()
+    rc, out = lftp_run(cmds, a.timeout)
+    if rc:
+        xfer_note_end(sid, "get", False, error=f"lftp rc={rc}: {out}", duration=round(time.time() - t0, 2))
+        die(f"get failed (lftp rc={rc}): {out}", 2)
+    xfer_note_end(sid, "get", True, duration=round(time.time() - t0, 2))
+    print(f"vaxctl: get {a.remote} -> {local} ({'ascii' if ascii_mode else 'binary'}, "
+          f"{os.path.getsize(local)} bytes)")
+
+
+# ---- lifecycle helpers ------------------------------------------------------
+def start_daemon(adopt=False):
+    if daemon_alive():
+        die("already running (vaxctl status)", 1)
+    os.makedirs(CFG["run_dir"], exist_ok=True)
+    os.makedirs(CFG["log_dir"], exist_ok=True)
+    if not adopt and port_open(CFG["console_port"]):
+        die(f"a simulator is already listening on {CFG['console_port']}; use --adopt")
+    args = [sys.executable, os.path.realpath(__file__), "_daemon"] + (["--adopt"] if adopt else [])
+    subprocess.Popen(args, start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=open(DAEMON_LOG, "ab"), stderr=subprocess.STDOUT)
+    for _ in range(60):
+        if daemon_alive():
+            return
+        time.sleep(0.25)
+    die(f"daemon did not start; see {DAEMON_LOG}")
+
+
+def wait_ready(timeout):
+    r = request({"op": "wait_ready"}, timeout)
+    print(f"vaxctl: {r.get('boot')}")
+    return bool(r.get("ok") and r.get("sim_running"))
+
+
+def stop_vax(timeout=600, force=False):
+    """Stop VMS + SIMH if running. Returns True if it was running.
+
+    force=False: clean VMS SHUTDOWN first (needs a working console).
+    force=True:  no VMS shutdown - like pulling the plug. Only for when the disks
+                 are about to be replaced (reset) or the console is unusable. Also
+                 deals with a wedged daemon and with a SIMH running outside vaxctl."""
+    was = False
+    if daemon_alive():
+        was = True
+        try:
+            r = request({"op": "stop", "force": force}, 60 if force else timeout)
+        except Exception as e:          # e.g. daemon wedged: only fatal without --force
+            if not force:
+                raise
+            r = {"ok": False, "error": repr(e)}
+        if r.get("ok"):
+            print(f"vaxctl: {r.get('message')}")
+        elif not force:
+            die(f"stop failed: {r.get('error')} (vaxctl stop --force skips the VMS shutdown)")
+        else:
+            print(f"vaxctl: daemon stop failed ({r.get('error')}); killing it")
+            try:
+                os.kill(int(open(DAEMON_PID).read()), signal.SIGTERM)
+            except (OSError, ValueError):
+                pass
+        for _ in range(40):
+            if not daemon_alive():
+                break
+            time.sleep(0.25)
+    pid = find_sim_pid()
+    if pid or port_open(CFG["console_port"]):
+        if not force:
+            die("a SIMH process is running outside vaxctl; stop it (or use --force) "
+                "before touching disks")
+        was = True
+        print(f"vaxctl: forcing SIMH pid {pid} to quit")
+        if not quit_simh(pid, hard=True):
+            die(f"could not stop SIMH pid {pid}")
+    return was
+
+
+# ---- snapshots (cold copies of the disk set; reflinks on btrfs) --------------
+SNAP_DIR = os.path.join(CFG["machine_dir"], "snapshots")
+DISK_DIR = os.path.join(CFG["machine_dir"], "disks")
+SNAP_FILES = [("disks/rq0.dsk", "rq0.dsk"), ("disks/rq1.dsk", "rq1.dsk"),
+              ("disks/rq2.dsk", "rq2.dsk"), ("nvram.bin", "nvram.bin")]
+
+
+def reflink_copy(src, dst):
+    subprocess.run(["cp", "--reflink=auto", "--sparse=always", src, dst], check=True)
+
+
+def snap_path(name):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name or ""):
+        die(f"bad snapshot name {name!r} (letters, digits, . _ -)")
+    return os.path.join(SNAP_DIR, name)
+
+
+def cmd_snapshot(a):
+    dest = snap_path(a.name)
+    if os.path.exists(dest) and not a.force:
+        die(f"snapshot {a.name!r} exists; use --force to replace it"
+            + (" (it is the reset default)" if a.name == "base" else ""))
+    was_running = stop_vax()
+    tmp = dest + ".partial"
+    if os.path.exists(tmp):
+        shutil.rmtree(tmp)
+    os.makedirs(tmp)
+    for src, name in SNAP_FILES:
+        reflink_copy(os.path.join(CFG["machine_dir"], src), os.path.join(tmp, name))
+    meta = {"name": a.name, "created": ts(), "note": a.note or "",
+            "from": "clean VMS shutdown" if was_running else "VAX was not running"}
+    with open(os.path.join(tmp, "meta.json"), "w") as f:
+        json.dump(meta, f, indent=2)
+    if os.path.exists(dest):
+        old = dest + ".old"
+        os.rename(dest, old)
+        os.rename(tmp, dest)
+        shutil.rmtree(old)
+    else:
+        os.rename(tmp, dest)
+    print(f"vaxctl: snapshot {a.name!r} saved ({meta['from']})")
+    if was_running and not a.no_start:
+        start_daemon()
+        sys.exit(0 if wait_ready(a.timeout) else 3)
+
+
+def cmd_reset(a):
+    src = snap_path(a.name)
+    if not os.path.isdir(src):
+        die(f"no snapshot {a.name!r} (vaxctl snapshots)")
+    # --force: the disks are about to be overwritten, so a clean VMS shutdown buys
+    # nothing; quit SIMH directly (works even with a dead console or wedged daemon).
+    stop_vax(force=a.force)
+    for dst, name in SNAP_FILES:
+        target = os.path.join(CFG["machine_dir"], dst)
+        tmp = target + ".resetting"
+        reflink_copy(os.path.join(src, name), tmp)
+        os.replace(tmp, target)
+    print(f"vaxctl: disks and NVRAM restored from snapshot {a.name!r}")
+    if not a.no_start:
+        start_daemon()
+        sys.exit(0 if wait_ready(a.timeout) else 3)
+
+
+def cmd_snapshots(a):
+    if not os.path.isdir(SNAP_DIR) or not os.listdir(SNAP_DIR):
+        print("vaxctl: no snapshots (vaxctl snapshot base)"); return
+    for name in sorted(os.listdir(SNAP_DIR)):
+        p = os.path.join(SNAP_DIR, name)
+        if not os.path.isdir(p) or name.endswith((".partial", ".old")):
+            continue
+        try:
+            meta = json.load(open(os.path.join(p, "meta.json")))
+        except (OSError, ValueError):
+            meta = {}
+        print(f"{name:16} {meta.get('created', '?'):20} {meta.get('from', ''):22} {meta.get('note', '')}")
+
+
+def monitor_note(payload):
+    """Best-effort: tell the daemon's web monitor about a file transfer, which
+    (unlike every other vaxctl operation) talks to the VAX directly over FTP
+    and never otherwise goes through the daemon. put/get must keep working
+    even if the daemon isn't running, so failures here are silent and never
+    raise or exit."""
+    if not daemon_alive():
+        return None
+    try:
+        sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sk.settimeout(3)
+        sk.connect(SOCK)
+        sk.sendall(json.dumps(payload).encode() + b"\n")
+        data = b""
+        while not data.endswith(b"\n"):
+            d = sk.recv(65536)
+            if not d:
+                break
+            data += d
+        sk.close()
+        return json.loads(data) if data else None
+    except (OSError, ValueError):
+        return None
+
+
+def xfer_note_start(name, detail):
+    r = monitor_note({"op": "note_start", "name": name, "detail": detail})
+    return r.get("start_id") if r else None
+
+
+def xfer_note_end(start_id, name, ok, error=None, duration=None):
+    if start_id is None:
+        return
+    monitor_note({"op": "note_end", "name": name, "start_id": start_id, "ok": ok,
+                  "severity": "success" if ok else "error",
+                  "error": error, "duration": duration})
+
+
+def request(obj, timeout):
+    sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sk.settimeout(timeout + 30)
+    try:
+        sk.connect(SOCK)
+    except (FileNotFoundError, ConnectionRefusedError):
+        die("vaxctl daemon is not running (vaxctl start)")
+    sk.sendall(json.dumps({**obj, "timeout": timeout}).encode() + b"\n")
+    data = b""
+    while not data.endswith(b"\n"):
+        d = sk.recv(65536)
+        if not d:
+            break
+        data += d
+    sk.close()
+    if not data:
+        die("daemon closed the connection without replying")
+    return json.loads(data)
+
+
+def daemon_alive():
+    if not os.path.exists(SOCK):
+        return False
+    try:
+        s = socket.socket(socket.AF_UNIX); s.connect(SOCK); s.close()
+        return True
+    except OSError:
+        return False
+
+
+def die(msg, code=3):
+    print(f"vaxctl: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def emit(resp, as_json):
+    if as_json:
+        print(json.dumps(resp, indent=2))
+    elif "output" in resp and resp["output"]:
+        print(resp["output"])
+    if not resp.get("ok"):
+        if not as_json:
+            for k in ("error", "hint"):
+                if resp.get(k):
+                    print(f"vaxctl: {resp[k]}", file=sys.stderr)
+        return 3 if "error" in resp else 2
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="vaxctl", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("start"); p.add_argument("--adopt", action="store_true")
+    p.add_argument("--no-wait", action="store_true"); p.add_argument("--timeout", type=float, default=900)
+    p = sub.add_parser("stop"); p.add_argument("--force", action="store_true")
+    p.add_argument("--timeout", type=float, default=600)
+    p = sub.add_parser("status"); p.add_argument("--json", action="store_true")
+    p = sub.add_parser("run"); p.add_argument("dcl"); p.add_argument("--timeout", type=float, default=120)
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("send"); p.add_argument("text", nargs="?", default="")
+    p.add_argument("--until"); p.add_argument("--quiet", type=float, default=3)
+    p.add_argument("--timeout", type=float, default=60); p.add_argument("--no-cr", action="store_true")
+    p.add_argument("--ctrl", metavar="KEY", help="send Ctrl-KEY instead of text")
+    p = sub.add_parser("wait"); p.add_argument("--timeout", type=float, default=900)
+    p = sub.add_parser("snapshot", help="stop VMS cleanly, save disks+NVRAM, restart")
+    p.add_argument("name"); p.add_argument("--note"); p.add_argument("--force", action="store_true")
+    p.add_argument("--no-start", action="store_true"); p.add_argument("--timeout", type=float, default=900)
+    p = sub.add_parser("reset", help="stop, restore a snapshot (default: base), start")
+    p.add_argument("name", nargs="?", default="base"); p.add_argument("--no-start", action="store_true")
+    p.add_argument("--force", action="store_true",
+                   help="skip the VMS shutdown and just quit SIMH (disks are replaced anyway)")
+    p.add_argument("--timeout", type=float, default=900)
+    sub.add_parser("snapshots", help="list snapshots")
+    for name in ("put", "get"):
+        p = sub.add_parser(name)
+        if name == "put":
+            p.add_argument("local"); p.add_argument("remote", nargs="?",
+                           help="VMS dir and/or name, e.g. DUA1:[BUILD] or [.SUB]FOO.C")
+        else:
+            p.add_argument("remote", help="VMS file, e.g. DUA1:[BUILD]FOO.C")
+            p.add_argument("local", nargs="?")
+        g = p.add_mutually_exclusive_group()
+        g.add_argument("--ascii", action="store_true"); g.add_argument("--binary", action="store_true")
+        p.add_argument("--timeout", type=float, default=300)
+    sub.add_parser("interrupt"); sub.add_parser("login"); sub.add_parser("sync-time")
+    sub.add_parser("release")
+    p = sub.add_parser("sim"); p.add_argument("simcmd", nargs="+")
+    p = sub.add_parser("log"); p.add_argument("-n", type=int, default=40)
+    p.add_argument("-f", action="store_true")
+    sub.add_parser("_daemon").add_argument("--adopt", action="store_true")
+    a = ap.parse_args()
+
+    if a.cmd == "_daemon":
+        daemon_main(a.adopt); return
+    if a.cmd == "put":
+        cmd_put(a); return
+    if a.cmd == "get":
+        cmd_get(a); return
+    if a.cmd in ("snapshot", "reset", "snapshots"):
+        {"snapshot": cmd_snapshot, "reset": cmd_reset, "snapshots": cmd_snapshots}[a.cmd](a)
+        return
+    if a.cmd == "start":
+        start_daemon(a.adopt)
+        if a.no_wait:
+            print("vaxctl: daemon started; booting in background (vaxctl wait)"); return
+        a.cmd = "wait"
+    if a.cmd == "wait":
+        sys.exit(0 if wait_ready(a.timeout) else 3)
+    if a.cmd == "status":
+        if not daemon_alive():
+            print("vaxctl: daemon not running"
+                  + (f"; but something is listening on {CFG['console_port']}"
+                     if port_open(CFG["console_port"]) else ""))
+            sys.exit(1)
+        r = request({"op": "status"}, 10)
+        if a.json:
+            print(json.dumps(r, indent=2))
+        else:
+            for k, v in r.items():
+                if k != "ok":
+                    print(f"{k:20} {v}")
+        return
+    if a.cmd == "log":
+        if a.f:
+            os.execvp("tail", ["tail", "-n", str(a.n), "-f", CONSOLE_LOG])
+        os.execvp("tail", ["tail", "-n", str(a.n), CONSOLE_LOG])
+    if a.cmd == "sim":
+        out = remote_cmds([" ".join(a.simcmd)])
+        # the remote console replays earlier sessions; keep only ours (after the last banner)
+        print(out.rsplit("Simulator Running...", 1)[-1].strip())
+        return
+    if a.cmd == "run":
+        r = request({"op": "run", "cmd": a.dcl}, a.timeout)
+        rc = emit(r, a.json)
+        if not a.json and "status" in r:
+            print(f"vaxctl: status {r['status']} ({r.get('severity', '-')})", file=sys.stderr)
+        if r.get("status") == "TIMEOUT":
+            rc = 124
+        sys.exit(rc)
+    if a.cmd == "send":
+        if a.ctrl:
+            r = request({"op": "ctrl", "key": a.ctrl}, a.timeout)
+        else:
+            r = request({"op": "send", "text": a.text, "until": a.until, "quiet": a.quiet,
+                         "cr": not a.no_cr}, a.timeout)
+        rc = emit(r, False)
+        print(f"vaxctl: state {r.get('state')}", file=sys.stderr)
+        sys.exit(rc)
+    if a.cmd == "stop" and a.force:
+        if not stop_vax(a.timeout, force=True):
+            print("vaxctl: nothing was running")
+        return
+    if a.cmd == "stop":
+        r = request({"op": "stop", "force": a.force}, a.timeout)
+        if r.get("ok"):                 # let the daemon finish exiting before returning
+            for _ in range(40):
+                if not daemon_alive():
+                    break
+                time.sleep(0.25)
+    else:
+        op = {"interrupt": "interrupt", "login": "login", "sync-time": "sync_time",
+              "release": "release"}[a.cmd]
+        r = request({"op": op}, 300)
+    if r.get("message"):
+        print(f"vaxctl: {r['message']}")
+    rc = emit({k: v for k, v in r.items() if k != "message"}, False)
+    if a.cmd == "sync-time" and r.get("ok"):
+        print(f"vaxctl: VMS clock {r['before']} -> {r['after']}"
+              + (" (TDF updated)" if r["tdf_changed"] else ""))
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,146 @@
+vaxctl: status %X10648268 (warning)
+%LINK-W-NUDFSYMS, 36 undefined symbols:
+%LINK-I-UDFSYM,         CLEARENV
+%LINK-I-UDFSYM,         CLOCK_GETTIME
+%LINK-I-UDFSYM,         DAEMON
+%LINK-I-UDFSYM,         ENDUSERSHELL
+%LINK-I-UDFSYM,         EXPLICIT_BZERO
+%LINK-I-UDFSYM,         FEXECVE
+%LINK-I-UDFSYM,         FORK
+%LINK-I-UDFSYM,         GETADDRINFO
+%LINK-I-UDFSYM,         GETGRNAM
+%LINK-I-UDFSYM,         GETGROUPLIST
+%LINK-I-UDFSYM,         GETRANDOM
+%LINK-I-UDFSYM,         GETRLIMIT
+%LINK-I-UDFSYM,         GETSPNAM
+%LINK-I-UDFSYM,         GETUSERSHELL
+%LINK-I-UDFSYM,         INITGROUPS
+%LINK-I-UDFSYM,         LOGIN
+%LINK-I-UDFSYM,         LOGOUT
+%LINK-I-UDFSYM,         LOGWTMP
+%LINK-I-UDFSYM,         NANOSLEEP
+%LINK-I-UDFSYM,         OPENLOG
+%LINK-I-UDFSYM,         OPENPTY
+%LINK-I-UDFSYM,         PRCTL
+%LINK-I-UDFSYM,         SETEGID
+%LINK-I-UDFSYM,         SETEUID
+%LINK-I-UDFSYM,         SETRESGID
+%LINK-I-UDFSYM,         SETRLIMIT
+%LINK-I-UDFSYM,         SETSID
+%LINK-I-UDFSYM,         SETUSERSHELL
+%LINK-I-UDFSYM,         SNPRINTF
+%LINK-I-UDFSYM,         STRLCAT
+%LINK-I-UDFSYM,         STRLCPY
+%LINK-I-UDFSYM,         SYSCALL
+%LINK-I-UDFSYM,         SYSLOG
+%LINK-I-UDFSYM,         TCGETATTR
+%LINK-I-UDFSYM,         TCSETATTR
+%LINK-I-UDFSYM,         VSNPRINTF
+%LINK-W-USEUNDEF, undefined symbol CLEARENV referenced
+        in psect TAB offset %X00000024
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol CLOCK_GETTIME referenced
+        in psect TAB offset %X0000002C
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol DAEMON referenced
+        in psect TAB offset %X00000038
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol ENDUSERSHELL referenced
+        in psect TAB offset %X00000044
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol EXPLICIT_BZERO referenced
+        in psect TAB offset %X00000058
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol FEXECVE referenced
+        in psect TAB offset %X00000068
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol FORK referenced
+        in psect TAB offset %X00000074
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol GETADDRINFO referenced
+        in psect TAB offset %X00000094
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol GETGRNAM referenced
+        in psect TAB offset %X000000A4
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol GETGROUPLIST referenced
+        in psect TAB offset %X000000A8
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol GETRANDOM referenced
+        in psect TAB offset %X000000C0
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol GETRLIMIT referenced
+        in psect TAB offset %X000000C4
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol GETSPNAM referenced
+        in psect TAB offset %X000000D0
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol GETUSERSHELL referenced
+        in psect TAB offset %X000000DC
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol INITGROUPS referenced
+        in psect TAB offset %X000000E0
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol LOGIN referenced
+        in psect TAB offset %X000000F8
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol LOGOUT referenced
+        in psect TAB offset %X000000FC
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol LOGWTMP referenced
+        in psect TAB offset %X00000100
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol NANOSLEEP referenced
+        in psect TAB offset %X0000011C
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol OPENLOG referenced
+        in psect TAB offset %X00000124
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol OPENPTY referenced
+        in psect TAB offset %X00000128
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol PRCTL referenced
+        in psect TAB offset %X00000130
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol SETEGID referenced
+        in psect TAB offset %X0000014C
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol SETEUID referenced
+        in psect TAB offset %X00000150
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol SETRESGID referenced
+        in psect TAB offset %X00000158
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol SETRLIMIT referenced
+        in psect TAB offset %X0000015C
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol SETSID referenced
+        in psect TAB offset %X00000160
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol SETUSERSHELL referenced
+        in psect TAB offset %X0000016C
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol SNPRINTF referenced
+        in psect TAB offset %X00000184
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol STRLCAT referenced
+        in psect TAB offset %X000001A0
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol STRLCPY referenced
+        in psect TAB offset %X000001A4
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol SYSCALL referenced
+        in psect TAB offset %X000001BC
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol SYSLOG referenced
+        in psect TAB offset %X000001C0
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol TCGETATTR referenced
+        in psect TAB offset %X000001C4
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol TCSETATTR referenced
+        in psect TAB offset %X000001C8
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1
+%LINK-W-USEUNDEF, undefined symbol VSNPRINTF referenced
+        in psect TAB offset %X000001E0
+        in module RTLPROBE file DUA1:[RTLPROBE]RTLPROBE.OBJ;1

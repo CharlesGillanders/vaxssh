@@ -1,0 +1,4 @@
+[submodule "dropbear"]
+	path = dropbear
+	url = https://github.com/CharlesGillanders/dropbear.git
+	branch = vms

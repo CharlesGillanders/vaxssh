@@ -1,0 +1,197 @@
+# vaxsim — OpenVMS 7.3 VAX on Open SIMH
+
+Hobby project: port Dropbear SSH to OpenVMS 7.3 VAX, developed on an emulated
+MicroVAX 3900 that Claude Code drives through `vaxctl`. Background, decisions and
+open questions are in `VAX VMS emulation project — handoff memo.md`. Read it
+before starting new work.
+
+## Ground rules
+
+- **Large changes:** before changing more than about 5% of a document or the codebase,
+  stop, explain the plan, and wait for Charles to agree.
+- **VMS licensing:** stay out of PAK and licence generation entirely. Don't read, run,
+  debug or improve `bin/pakgen*`, `bin/LIC*.CMD`, `iso/LIC.CMD`, or
+  `SYS$MANAGER:LIC.CMD` on the VAX.
+- **Use Open SIMH (`open-simh/`), not simh/simh.** The binaries in `bin/` were
+  built from simh/simh (a post-2022 commit carrying the restrictive licence clause). Keep them
+  for reference only.
+- **Credentials:** never type, read or set VMS passwords. Unattended login uses
+  `~/.config/vaxctl/credentials` (written by Charles, mode 0600). `vaxctl` reads it;
+  Claude doesn't open it. If a login fails or a password has expired, stop and ask Charles.
+- **Security honesty (SSH work):** flag weak randomness and non-constant-time crypto
+  paths. Don't paper over them.
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `open-simh/` | Open SIMH source; `BIN/microvax3900` is the simulator in use |
+| `mv3900/mv3900.ini` | Machine config: 512 MB, NAT, telnet console 2323, remote console 4242 |
+| `mv3900/disks/rq{0,1,2}.dsk` | **Working** disks: system `OPENVMS073` (DUA0), `DATA1`, `DATA2` |
+| `mv3900/snapshots/<name>/` | Saved disk sets + NVRAM for `vaxctl reset`; `base` is the known-good one |
+| `mv3900/nvram.bin` | KA655 NVRAM (no boot device saved; `vaxctl` answers `Device?` with DUA0) |
+| `data/` | **Original** disk images and old configs. Never attach, write or delete these |
+| `iso/` | VMS 7.3 media, compilers (DEC C 6.4 = `C_Compiler_64.zip`), TCP/IP 5.1 |
+| `vaxctl/vaxctl` | Harness: daemon + CLI (Python 3 standard library only) |
+| `run/` | Daemon socket and PID files |
+| `log/` | `vaxctl-console.log` (full console), `vaxctl-daemon.log`, `simh-stdout.log` |
+
+## Driving the VAX: always via `vaxctl`
+
+```
+V=vaxctl/vaxctl          # from the vaxsim directory
+$V status                # is it up? console state? monitor URL
+$V start                 # launch, boot, log in, sync clock (~2 min; use timeout >= 600 s)
+$V run "SHOW SYSTEM"     # clean output on stdout; status on stderr; exit code below
+$V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
+```
+
+- **Check every command's VMS status.** `run` prints `vaxctl: status %Xnnnnnnnn
+  (severity)` on stderr. Exit codes: 0 success/info, 2 warning/error/fatal,
+  124 timeout, 3 vaxctl/console problem. Warning statuses (exit 2) are often
+  harmless, e.g. `%DIRECT-W-NOFILES`, but read them.
+- **Timeouts:** the VAX is slow and DEC C compiles are slower. Pass `--timeout`
+  generously (default 120 s) and set the Bash tool timeout above it. A timeout
+  doesn't kill the command: use `$V send` to answer a prompt or `$V interrupt`
+  (Ctrl-Y) to abort.
+- **Interactive procedures** (TCPIP$CONFIG, UTC$TIME_SETUP, installers): step through
+  with `$V send "ANSWER" --until 'regex for next prompt$'` and read each reply.
+- **Moving files** (FTP through the NAT using lftp, under 1 s per file):
+  ```
+  $V put src/foo.c 'DUA1:[BUILD]'          # into a directory (name taken from the file)
+  $V put build.com 'DUA1:[BUILD]BUILD.COM' # explicit name
+  $V get 'DUA1:[BUILD]FOO.LIS' out/        # into a local dir or file
+  ```
+  Mode is chosen from the extension: `.c .h .com .txt .mms .opt .mar …` go ASCII
+  (variable-length records, which DEC C needs); anything else goes binary (fixed
+  512-byte records on VMS, exact size on the way back). Override with `--ascii` or
+  `--binary`. The VMS directory must exist (`$V run 'CREATE/DIRECTORY DUA1:[BUILD]'`).
+  Remote file specs are VMS syntax; quote them for the shell. ODS-2 names allow one dot.
+- **Clean state** (cold snapshots: clean SHUTDOWN, then reflink copy; each ~2.5 min):
+  ```
+  $V reset                     # restore 'base' and boot (the usual "give me a clean VAX")
+  $V reset --force             # same, but skip the VMS shutdown (~2 min instead of ~2.5;
+                               # also works with a dead console or a wedged daemon)
+  $V reset NAME --no-start     # restore another snapshot, leave it stopped
+  $V snapshot NAME --note "…"  # save current disks+NVRAM (restarts the VAX afterwards)
+  $V snapshots                 # list
+  ```
+  `reset --force` is safe because the working disks are thrown away. Never use
+  `stop --force` (plug-pull: VMS rebuilds volumes on next mount) to keep working
+  on the same disks unless the console is unusable.
+  `base` = clean OpenVMS 7.3 with QE0 NAT networking, FTP, TDF 0, SYSTEM password
+  lifetime NONE, **and GNU C 2.7.1** in `DUA1:[GNU_CC]` (logicals defined by
+  `SYSTARTUP_VMS.COM`, `GCC` symbol by `SYLOGIN.COM`; edits kept in `vmsconf/`).
+  `base-pre-gcc` = the same without GCC. Don't replace `base` (`--force`) without
+  asking Charles.
+  Snapshots live in `mv3900/snapshots/`; on btrfs they cost almost nothing until disks diverge.
+- **DEC C works:** Compaq C V6.4-005 is installed (`CC`, `LINK`, `RUN` all tested with a
+  hello world uploaded via `put`).
+- **Humans:** `$V release` hands the console to `telnet localhost 2323`. Stay logged
+  in, then Ctrl-] quit. The next `$V run` reconnects. Only one console
+  connection at a time.
+- **Monitor:** http://127.0.0.1:8023/ (read-only) shows the live console, status and
+  vaxctl activity, including `put`/`get` file transfers (reported best-effort; they
+  bypass the daemon, so transfers still work if it isn't running).
+- **SIMH commands:** `$V sim "show xq"` (single-command mode, VAX keeps running).
+
+## Hard-won facts
+
+- After `stop`, ports 2323/4242 can sit in TIME_WAIT for about a minute. `start` waits for
+  them. `mv3900.ini` uses `set on` / `on error … exit 1` so a busy port aborts SIMH
+  rather than booting with the console on stdin. Never bypass this.
+- SIMH reads stdin only while stopped at `sim>`. After VMS SHUTDOWN it stops by itself
+  (halt-loop detection); a running VAX is stopped with SIGTERM (SIMH drops to `sim>`).
+  Then `vaxctl` writes `exit` to its stdin pipe, so NVRAM is saved and files closed.
+  Don't use the remote console's Ctrl-E multi-command mode; it has left the remote
+  console wedged.
+- OPA0 shows no `Username:` until Return is pressed. Audit messages contain
+  `Username:` fields that are not prompts.
+- Never press Return at `Password:`, `New password:` or `Verification:`. Failed logins count
+  towards VMS break-in evasion (`SHOW INTRUSION`, `DELETE/INTRUSION_RECORD`).
+- Network: QE0 = 10.0.2.15/24, gateway 10.0.2.2, DNS 8.8.8.8. Host forwards
+  2222→22 (SSH under test), 2023→23 (telnet), 2021→21 (FTP). The NAT forwards listen
+  on all interfaces, not just localhost.
+- FTP data connections work through the NAT only with lftp's passive-mode address
+  fix (`ftp:fix-pasv-address`, on by default). Plain FTP clients fail.
+- Clock: VMS keeps the year on disk; `vaxctl start` syncs TDF and time from the host.
+  SYSTEM's password lifetime is NONE (it expired when the clock jumped from 2024 to 2026).
+- `AUTHORIZE` opens `SYSUAF.DAT` in the *current directory*. Run it from
+  `SYS$SYSTEM` and answer NO if it offers to create a new file.
+- **DEC C V6.4 on VAX (verified 2026-12-02, `probes/longlong/RESULTS.md`):** no 64-bit
+  integers at all (`long long`, `__int64` → `%CC-E-NOLONGLONG`; no `<stdint.h>`;
+  `<inttypes.h>` int64_t is a two-int struct). `long` is 32 bits. C99 syntax mostly
+  works by default (`//`, mixed declarations, variadic macros, `bool`, `inline`,
+  designated initialisers, compound literals, VLAs, `__func__`), but
+  `__STDC_VERSION__` is undefined and **`snprintf` is missing from the C RTL**: it
+  compiles silently and fails at link time. Check every RTL function the port uses.
+- **GNU C 2.7.1 does have `long long`** (verified 2026-12-02, same RESULTS.md): the 1995
+  gcc-vms kit is in `kits/gcc-2.7.1/`. 64-bit arithmetic matches the host; 64-bit
+  multiply is inline and branch-free; divide and right shift call gcclib helpers.
+  It links against **VAXCRTL** (not DEC C's DECC$SHR) and its printf can't format
+  `%lld`. Installing it only touches the working disks (DUA1:[GNU_CC]); a `reset`
+  removes it.
+- **Chosen direction (Charles, 2026-12-02): the "middle route".** Compute-only code
+  (crypto, bignum) is built with GCC 2.7.1 for `long long`; everything else with DEC C;
+  link `MAIN, GCCOBJS, GNU_CC:[000000]GCCLIB/LIBRARY` against the DEC C RTL. Verified
+  working (`probes/mixed/RESULTS.md`). Rules: only 32-bit words cross the GCC/DEC C
+  boundary; GCC modules make **no C RTL calls** (check the link map: no VAXCRTL);
+  lowercase external names; no division or variable right shifts on secrets.
+- **Dropbear port** (`dropbear/`, branch `vms` from `DROPBEAR_2026.94`): plan, status and
+  every build rule are in `dropbear/vms/PORTING.md`. Phase 2 (crypto on the VAX) works:
+  18/18 known-answer tests. Build: `sh vms/stage.sh && sh vms/upload.sh`, then
+  `@DUA1:[DB.VMS]BUILD_CRYPTO` (~6 min). Key VAX rules: DEC C with `/EXTERN=COMMON` (gcc-vms
+  global data is overlaid psects); link crypto objects via `DUA1:[DB.OBJ]CRYPTO.OPT/OPTIONS`,
+  never by library search (data-only modules get dropped silently); keep DCL commands
+  short (TKNOVF/BUFOVF). `DUA1:[DB]` lives on the working disks: a `reset` wipes it.
+- **Performance, after speed-ups 1+2 (2026-12-02, both implemented & tested):**
+  `DROPBEAR_DH_PRIV_BITS 512` (short DH exponent) + `DROPBEAR_RSA_CRT 1` (CRT signing with
+  base + per-prime exponent blinding, and a fault-check verify before returning a
+  signature) cut the handshake's public-key cost from ≈105s to ≈32s on the emulator
+  (≈3-5min estimated on real hardware). Both options default OFF (`src/default_options.h`);
+  only `vms/localoptions.h` turns them on. 20/20 logins passed on Linux with stock OpenSSH;
+  `vms/test/speed_test.c` verifies the exact `rsa_crt_sign()` arithmetic plus its fault
+  check, against a real RSA-2048 key, on the VAX. See PORTING.md §9.
+- **Speed-up 3 (MACRO-32) explored, not implemented:** GCC's comba inner loop wastes ~8 of
+  ~11 instructions per digit pair correcting for a 32-bit-digit sign case that can't occur
+  with this build's `MP_28BIT` digits. Est. 1.5-2.5x further gain on `mp_exptmod`, but more
+  risk/effort than 1+2 for a smaller return. See PORTING.md §9's "explore" section;
+  awaiting Charles's decision on whether to proceed now or after Phase 3.
+- **Phase 3 progress (2026-12-02):**
+  - **`vms/vms_snprintf.c` (snprintf/vsnprintf): done, tested on real DEC C on the VAX**
+    (35/35 cases, incl. the `%lld`/`%llu`/`%llx` path against DEC C's real `int64_t`
+    two-word struct, field names `__p1`/`__p2` - verified by extracting
+    `SYS$LIBRARY:DECC$RTLDEF.TLB(INTTYPES)`, not guessed). Two real bugs caught by testing
+    in stages (host → stand-in struct → real VAX) before trusting either: a
+    check-before-include ordering bug, and a wrong assumed struct field layout. Scope
+    finding: nothing in the real server build (as configured) ever constructs a live
+    64-bit value to format - the only `long long` uses in Dropbear's own source are in
+    files this build already excludes.
+  - **`vms/vms_random.c` (entropy pool): done, tested on real DEC C on the VAX.** Key
+    design fact: Dropbear runs inetd-mode here (fresh process per SSH connection, no
+    fork()), so unlike Linux's kernel-maintained `/dev/urandom`, **the persisted seed file
+    IS the entire inter-connection state** - its read-mix-immediately-rewrite handling
+    under an exclusive file lock is the actual security-critical part, more so than which
+    local jitter sources get mixed in on top. `LIB$GETJPI`'s real signature (6 args, no AST
+    params - very different from a first guess) came from the RTL manual, not another
+    guess; `$GETTIM`, `LIB$GETJPI(JPI$_CPUTIM)` and the file-locking behaviour (a plain
+    `open(O_RDWR)` IS denied while another process holds the file - confirmed via a real
+    two-process SPAWN test) were all confirmed working on the VAX, not assumed. Integration
+    into `src/dbrandom.c` is a ~15-line `#ifdef __VMS` (plus a 3-line declaration) calling
+    `vms_seed_from_file()`/`vms_collect_jitter()` at the point in `seedrandom()` *after*
+    `hashpool` is finalised (an earlier draft would have had the VMS entropy silently
+    discarded by `sha256_done()` if mixed in too early - caught by reasoning through the
+    existing code's structure before wiring it in, not by a failing test). Normal Linux
+    build rebuilt and re-smoke-tested after the shared-file edit: unaffected.
+  - **PTY/process model: feasibility confirmed, not yet implemented** (the memo's "hard
+    part", ~4-6 weekends estimated). Real mechanism found via
+    `SYS$COMMON:[SYSHLP.EXAMPLES]LOGGER.C` (DEC-copyrighted, 1989, **do not copy or commit
+    it** - read for the technique only): `PTD$CREATE` (a real, linkable facility -
+    `PTD$SERVICES_SHR` confirmed present in `IMAGELIB.OLB`) → `SYS$GETDVIW(DVI$_DEVNAM)`
+    discovers the slave terminal device name → `$CREPRC` spawns `LOGINOUT` on it. Master
+    side I/O is `PTD$READ`/`PTD$WRITE` with AST completion, **not `select()`** - which
+    sidesteps the memo's own "does `select()` work on terminal devices" open question for
+    the pty side entirely. See PORTING.md §13 for the full write-up and what's still open
+    (exact per-argument semantics, window size, `$CREPRC` privilege requirements).
+  - **`vaxctl` monitor now also shows `put`/`get` file transfers** in the activity panel
+    (best-effort: they bypass the daemon, so transfers still work if it isn't running).
