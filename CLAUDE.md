@@ -183,15 +183,21 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     discarded by `sha256_done()` if mixed in too early - caught by reasoning through the
     existing code's structure before wiring it in, not by a failing test). Normal Linux
     build rebuilt and re-smoke-tested after the shared-file edit: unaffected.
-  - **PTY/process model: feasibility confirmed, not yet implemented** (the memo's "hard
-    part", ~4-6 weekends estimated). Real mechanism found via
-    `SYS$COMMON:[SYSHLP.EXAMPLES]LOGGER.C` (DEC-copyrighted, 1989, **do not copy or commit
-    it** - read for the technique only): `PTD$CREATE` (a real, linkable facility -
-    `PTD$SERVICES_SHR` confirmed present in `IMAGELIB.OLB`) → `SYS$GETDVIW(DVI$_DEVNAM)`
-    discovers the slave terminal device name → `$CREPRC` spawns `LOGINOUT` on it. Master
-    side I/O is `PTD$READ`/`PTD$WRITE` with AST completion, **not `select()`** - which
-    sidesteps the memo's own "does `select()` work on terminal devices" open question for
-    the pty side entirely. See PORTING.md §13 for the full write-up and what's still open
-    (exact per-argument semantics, window size, `$CREPRC` privilege requirements).
+  - **PTY/process model: core mechanism PROVEN end to end on the real VAX (2026-12-02)**
+    (the memo's "hard part", ~4-6 weekends estimated). `dropbear/probes_pty/pty_probe.c`
+    creates a pty (`PTD$CREATE`), discovers its slave device (`SYS$GETDVIW(DVI$_DEVNAM)` →
+    `_FTAn:`), spawns a real `LOGINOUT` on it (`$CREPRC`, redirecting its SYS$INPUT/OUTPUT),
+    and reads LOGINOUT's actual output back through the master side (`PTD$READW`) -
+    getting back a real `Welcome to OpenVMS...`/`Username:` banner, unfaked. Exact argument
+    semantics came from the OpenVMS I/O User's Reference Manual, Appendix D (one correction
+    vs `SYS$COMMON:[SYSHLP.EXAMPLES]LOGGER.C`'s real, DEC-copyrighted-1989-so-reference-only
+    example: trust the example's `&chan` by-reference usage over the manual's "by value"
+    field for that one argument). One real bug found and fixed: `PTD$READ`/`WRITE` buffers
+    must point inside `PTD$CREATE`'s registered page-aligned `inadr` range, not a separate
+    stack buffer, or VMS returns `ACCVIO`. `PTD$DELETE` also cleanly terminates the spawned
+    `LOGINOUT` - no manual process cleanup needed. Still open: async I/O (AST completion,
+    not the probe's synchronous `PTD$READW`), writing to the pty, window size, the
+    self-pipe `select()` trick, and wiring this into Dropbear's actual session code. See
+    PORTING.md §14.
   - **`vaxctl` monitor now also shows `put`/`get` file transfers** in the activity panel
     (best-effort: they bypass the daemon, so transfers still work if it isn't running).
