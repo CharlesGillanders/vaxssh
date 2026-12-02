@@ -206,5 +206,20 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     `SYS$HIBER`/`SYS$WAKE` let `main()` sleep between AST deliveries. Still open: window
     size, the self-pipe `select()` trick, `PTD$CANCEL` for in-flight I/O on teardown, and
     wiring this into Dropbear's actual session code. See PORTING.md §§14-15.
+  - **Self-pipe/loopback-socket `select()` trick: also PROVEN (2026-12-02).**
+    `dropbear/probes_pty/pty_probe3.c` extends `pty_probe2.c`'s AST chaining with a
+    loopback TCP socket pair (VMS DEC C has no `socketpair()`/`AF_UNIX`) standing in for a
+    Unix self-pipe: `read_ast()` writes one byte to it after each chunk, and `main()`
+    blocks in a real `select()` on the other end instead of `SYS$HIBER`/`SYS$WAKE`.
+    Confirmed on the real VAX: `select()` returned in 0s every time the AST fired (not the
+    15s timeout), ground rule held (stopped clean at `Password:`), no leftover `LOGINOUT`
+    after teardown. This was the last unbuilt piece of the PTY mechanism itself - what's
+    left now is wiring it into Dropbear's actual session code. See PORTING.md §16.
+    **DCL/vaxctl quirk found along the way:** linking against a shareable image
+    (`PTD$SERVICES_SHR.EXE`) needs `/SHARE` as an options-file keyword via
+    `LINK foo,SYS$INPUT/OPT` + a continuation line, not a command-line qualifier; getting
+    that continuation line through `vaxctl run` (which sends one `\r`-terminated write)
+    needs `\r` (not `\n`) between the lines, and `LINK`'s `SYS$INPUT` read then needs an
+    explicit `vaxctl send --ctrl Z` to end it. See PORTING.md §16 for the full writeup.
   - **`vaxctl` monitor now also shows `put`/`get` file transfers** in the activity panel
     (best-effort: they bypass the daemon, so transfers still work if it isn't running).
