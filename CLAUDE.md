@@ -195,9 +195,16 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     field for that one argument). One real bug found and fixed: `PTD$READ`/`WRITE` buffers
     must point inside `PTD$CREATE`'s registered page-aligned `inadr` range, not a separate
     stack buffer, or VMS returns `ACCVIO`. `PTD$DELETE` also cleanly terminates the spawned
-    `LOGINOUT` - no manual process cleanup needed. Still open: async I/O (AST completion,
-    not the probe's synchronous `PTD$READW`), writing to the pty, window size, the
-    self-pipe `select()` trick, and wiring this into Dropbear's actual session code. See
-    PORTING.md §14.
+    `LOGINOUT` - no manual process cleanup needed.
+  - **Async PTD$READ/WRITE with AST chaining: also PROVEN (2026-12-02).**
+    `dropbear/probes_pty/pty_probe2.c` replaces the blocking `PTD$READW` with real
+    asynchronous `PTD$READ` (AST completion routine re-queues the next read - "AST
+    chaining") and tests `PTD$WRITE` for the first time: sends the username ("SYSTEM",
+    not a secret) once `Username:` appears, sees the real `Password:` prompt come back,
+    and **stops cleanly right there** - the ground rule (never type/read/set VMS
+    passwords) respected by design, matching where `vaxctl` itself always stops.
+    `SYS$HIBER`/`SYS$WAKE` let `main()` sleep between AST deliveries. Still open: window
+    size, the self-pipe `select()` trick, `PTD$CANCEL` for in-flight I/O on teardown, and
+    wiring this into Dropbear's actual session code. See PORTING.md §§14-15.
   - **`vaxctl` monitor now also shows `put`/`get` file transfers** in the activity panel
     (best-effort: they bypass the daemon, so transfers still work if it isn't running).
