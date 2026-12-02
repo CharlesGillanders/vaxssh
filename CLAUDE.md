@@ -1,4 +1,4 @@
-# vaxsim — OpenVMS 7.3 VAX on Open SIMH
+# vaxssh — OpenVMS 7.3 VAX on Open SIMH
 
 Hobby project: port Dropbear SSH to OpenVMS 7.3 VAX, developed on an emulated
 MicroVAX 3900 that Claude Code drives through `vaxctl`. Background, decisions and
@@ -39,7 +39,7 @@ before starting new work.
 ## Driving the VAX: always via `vaxctl`
 
 ```
-V=vaxctl/vaxctl          # from the vaxsim directory
+V=vaxctl/vaxctl          # from the vaxssh directory
 $V status                # is it up? console state? monitor URL
 $V start                 # launch, boot, log in, sync clock (~2 min; use timeout >= 600 s)
 $V run "SHOW SYSTEM"     # clean output on stdout; status on stderr; exit code below

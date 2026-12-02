@@ -1,4 +1,4 @@
-# vaxsim
+# vaxssh
 
 A hobby project: an SSH server for OpenVMS 7.3 on VAX, ported from
 [Dropbear](https://github.com/mkj/dropbear), developed on
@@ -34,8 +34,8 @@ Not committed, and why — see [`.gitignore`](.gitignore) for the exact paths:
 ## Quickstart
 
 ```bash
-git clone --recurse-submodules https://github.com/CharlesGillanders/vaxsim.git
-cd vaxsim
+git clone --recurse-submodules https://github.com/CharlesGillanders/vaxssh.git
+cd vaxssh
 ```
 
 You'll also need Open SIMH built locally (see `CLAUDE.md`) and your own VMS 7.3 VAX
