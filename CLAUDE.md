@@ -94,6 +94,10 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
   vaxctl activity, including `put`/`get` file transfers (reported best-effort; they
   bypass the daemon, so transfers still work if it isn't running).
 - **SIMH commands:** `$V sim "show xq"` (single-command mode, VAX keeps running).
+  `$V sim "examine pc"` / `"examine psl"` sampled repeatedly while something is hung is a
+  real diagnostic technique, not just a curiosity - a PC pinned in a narrow range plus
+  `PSL` showing `CURMOD=K` confirms a genuine kernel-mode spin (as opposed to real,
+  advancing work) without needing symbols or a debugger. See PORTING.md section 24.
 
 ## Hard-won facts
 
@@ -372,3 +376,28 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     against boot timing needed for the next attempt. See PORTING.md section 23 for the
     full writeup and what's still open (bug 2's actual root cause and fix, then
     re-verifying the persistent listener across a real reboot cycle again).
+  - **Busy-loop root-caused to the VMS kernel itself, not Dropbear (2026-12-03).** Added
+    rate-limited C-level logging around `select()`/`accept()` (plus a self-exit after N
+    iterations, to let the listener's redirected log file close so FTP could read it) -
+    this never fired at any threshold tried (50000, then 50), because the hang is
+    `select()` itself never returning, not Dropbear's own loop logic; reverted afterward
+    rather than kept, since it added no diagnostic value and a forgotten self-exit
+    threshold would be a real footgun if ever re-enabled for production use. What actually
+    worked: sampling the VAX CPU's own PC and PSL registers live, mid-hang, via `vaxctl
+    sim "examine pc"`/`"examine psl"` (SIMH's own safe single-command mode) - the PC
+    stayed pinned in a ~600-byte system-space window on every sample, and `PSL` showed
+    `CURMOD=K PRVMOD=U` every single time: execution is genuinely stuck in kernel mode
+    (almost certainly inside UCX's own driver code, given the address is deep in dynamic
+    S0 space), having trapped in from Dropbear's own `select()` call and never returning.
+    **This isn't a Dropbear bug** - no amount of C-source change can fix a loop that never
+    leaves the kernel; the "no controlling terminal" theory from the previous entry
+    remains the leading candidate for *why*, now with hard register-level evidence behind
+    it, but still unproven. Also found and fixed in `vaxctl` itself along the way: `get`/
+    `put` crashed with `UnicodeDecodeError` on non-UTF8 bytes in `lftp`'s own output
+    (`errors="replace"` now, a real latent bug, unrelated to this investigation, kept as a
+    permanent fix). Also hit a completely separate, transient, host-level SIMH issue once
+    (NAT networking stuck in an unthrottled `bind()`-retry loop, ~99% host CPU, zero VMS
+    console output at all - resolved by a plain relaunch; worth distinguishing from the
+    kernel busy-loop by checking `log/simh-stdout.log`'s tail, since the two look similar
+    at the `ps`-level but are unrelated with different fixes). See PORTING.md section 24
+    for the full writeup.

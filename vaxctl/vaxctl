@@ -1357,7 +1357,7 @@ def lftp_run(commands, timeout):
     env = dict(os.environ, LFTP_PASSWORD=pw)
     try:
         p = subprocess.run(["lftp", "-c", script], env=env, capture_output=True,
-                           text=True, timeout=timeout)
+                           text=True, errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         die(f"lftp timed out after {timeout}s", 124)
     return p.returncode, (p.stdout + p.stderr).strip()
