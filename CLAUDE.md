@@ -243,3 +243,26 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     separate, substantial next phase. See PORTING.md §17 for the full writeup and the
     rest of what's still open (window size, `PTD$CANCEL`, real exit-status propagation,
     a write-retry busy-loop inefficiency, non-pty exec).
+  - **The full Dropbear server: built AND LINKED on the real VAX for the first time
+    (2026-12-03).** `DUA1:[DB.OBJ]DROPBEAR.EXE` exists - 44 DEC C modules (the trimmed
+    Dropbear core/server set, same split as the crypto build in spirit: `vms/
+    lists/dropbear_server.txt`), linked against `CRYPTO.OLB`'s objects and
+    `PTD$SERVICES_SHR`. **It runs**: refuses to start without `-i` (confirms
+    `INETD_MODE`), and with `-i` fails cleanly on a missing host key - real
+    `main()`/arg-parsing/host-key-loading logic exercised on real VAX hardware, not a
+    crash. New `vms/build_server.com` (`@BUILD_SERVER`/`@BUILD_SERVER ONE
+    file.C`/`@BUILD_SERVER LINK`) mirrors `build_crypto.com`'s pattern. Fixed along the
+    way: `DROPBEAR_SVR_MULTIUSER 0` added (no `seteuid`/`setegid`/`getgroups` on VMS);
+    `NON_INETD_MODE 0`/`INETD_MODE 1` added (no `fork`/`daemon`/`listen` path at all);
+    quoted relative `#include`s don't resolve on DEC C (fixed in `includes.h` and the two
+    `vms_pty.h` includes); a wildcard or a named options file can't go inside a
+    `SYS$INPUT/OPT` stream (both `.OPT` files now go directly on `LINK`'s command line);
+    `/EXTERN=COMMON` needed on the DEC C compile (matches the crypto build's GCC modules'
+    global-data psect model); a real bug in `vms_snprintf.c`'s declared vs. actual
+    function names (`vms_compat.h` had invented wrong names, only caught at `LINK`); two
+    DCL loop bugs in `BUILD_SERVER.COM` itself that silently skipped files with zero
+    reported failures. **No SSH client has connected yet** - no host key generated, no
+    TCP/IP auxiliary-server entry configured to spawn `dropbear -i` on a real connection.
+    That's the next milestone. See PORTING.md §18 for the full writeup, every individual
+    fix, and the remaining open items (window size, `PTD$CANCEL`, real exit-status
+    propagation, write-retry busy loop, non-pty exec, an unverified `TCP_NODELAY` guess).
