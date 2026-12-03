@@ -401,3 +401,15 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     kernel busy-loop by checking `log/simh-stdout.log`'s tail, since the two look similar
     at the `ps`-level but are unrelated with different fixes). See PORTING.md section 24
     for the full writeup.
+  - **The "no controlling terminal" theory tested and REFUTED (2026-12-03).** Ran the
+    exact same `SPAWN/NOWAIT/NOLOG/INPUT=NLA0:/OUTPUT=...` pattern interactively (no
+    reboot needed) against the same `DROPBEAR.EXE` - completely healthy: `SHOW SYSTEM`
+    showed it correctly blocked in `accept()` (`LEF`, flat `0.15s` CPU time, not the
+    busy-loop signature), and a real `ssh` client authenticated through it cleanly. So
+    `/INPUT=NLA0:` by itself is **not** the cause - the real differentiator is something
+    specific to running from *within `SYSTARTUP_VMS.COM`'s own process context* at boot
+    time (quotas, privileges, or a timing dependency), not simply "no terminal." See
+    PORTING.md section 25 for the full writeup and the suggested next experiment
+    (capturing `SHOW PROCESS/PRIVILEGE`/`QUOTA`/`F$GETJPI` from inside
+    `DROPBEAR_STARTUP.COM` itself on a real reboot, to compare directly against the same
+    commands run interactively).
