@@ -288,3 +288,33 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     follow-on fix. See PORTING.md section 19 for the full writeup, the exact errnos
     measured, and the two DCL/UCX mechanics found along the way (foreign-command argument
     case-downcasing, `UCX SET SERVICE`'s all-qualifiers-together requirement).
+  - **First successful SSH login handshake, for real, over the network (2026-12-03).** A
+    real `ssh` client connected through the host's NAT port-forward, completed version
+    exchange, KEXINIT negotiation, Diffie-Hellman key exchange, RSA host-key verification
+    (the client wrote it to its own `known_hosts`), and auth negotiation, ending in the
+    correct `Permission denied (publickey)` for a user with no matching key - against
+    `DROPBEAR.EXE` running for real on the VAX. Section 19's `select()`/`ENOTSOCK` finding
+    turned out to be specific to UCX's auxiliary-server connection handoff (confirmed via
+    two more probes: a socket this process creates and `accept()`s **itself** works
+    completely normally with `select()`/`getsockname()`) - so switched from `INETD_MODE`
+    to `NON_INETD_MODE` (Dropbear listens itself; `DEBUG_NOFORK` handles one connection per
+    process invocation since there's no `fork()`, something external restarts it for the
+    next one). That switch surfaced four more real, now-fixed bugs: no `getaddrinfo()` at
+    all (`ENOSYS` - built the one address `dropbear_listen()` needs by hand instead);
+    `daemon()` needed a real (now `#ifdef __VMS` no-op) symbol for the first time;
+    `accept()`/`getnameinfo()` reject an `*addrlen` bigger than the real address family's
+    struct size (`sizeof(sockaddr_storage)`, 128 bytes, vs the real `sockaddr_in`, 16 -
+    this one caused a tight busy-loop that looks identical to slow RSA/DH math on CPU time
+    alone, only the I/O-count trend tells them apart); and a real `pipe()` (the internal
+    wakeup signal_pipe) mixed into the same `select()` fd_set as a real socket fails the
+    whole call with `ENOTSOCK` - fixed by reusing the pty's own loopback-socket self-pipe
+    trick (sections 16-17) a second time. Also found and fixed: VMS file specs don't allow
+    the Unix temp-file-then-`link()` atomic-write idiom (`gensignkey.c`), which only
+    surfaced once a host key actually had to be *regenerated* for real. **Real timing**,
+    measured directly on this VAX: ~8 minutes cold (host key generation + one full
+    handshake), ~3:48 for the handshake alone with an existing key - both far past an
+    earlier, pre-this-testing "~32s" estimate, not investigated further this pass
+    (correctness over speed, for a first login). See PORTING.md section 20 for the full
+    writeup, every fix, and what's still open (making the listener restart permanent, a
+    real *authenticated* login exercising the pty for the first time with a genuine
+    connection - the natural next milestone).
