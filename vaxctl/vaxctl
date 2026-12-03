@@ -23,10 +23,14 @@ between calls; the CLI talks to it over a Unix socket in ../run/.
   vaxctl reset [NAME] [--force]        stop (--force: no shutdown), restore snapshot (default base), start
   vaxctl snapshots                     list snapshots
 
-Read-only web monitor (started by the daemon): http://127.0.0.1:8023/
+Read-only web monitor (started by the daemon): http://<CFG["monitor_host"]>:8023/
 live console, status (incl. SIMH CPU/RSS), vaxctl activity (incl. put/get file
 transfers, reported best-effort even though they bypass the daemon), daemon
-log. It has no route that writes to the VAX and binds to localhost only.
+log. It has no route that writes to the VAX; CFG["monitor_host"] defaults to
+0.0.0.0 (all interfaces) and the monitor has no authentication, so anyone who
+can reach this host on any interface can view it - set it to "127.0.0.1" to
+restrict it to this machine, or a specific interface address to scope it
+further.
 
 Exit codes for run: 0 VMS success/info, 2 VMS warning/error/fatal, 124 timeout,
 3 vaxctl/daemon/console-state error.
@@ -49,7 +53,7 @@ CFG = {
     "run_dir": os.path.join(ROOT, "run"),
     "log_dir": os.path.join(ROOT, "log"),
     "creds": os.path.expanduser("~/.config/vaxctl/credentials"),
-    "monitor_host": "127.0.0.1",     # read-only web monitor; localhost only
+    "monitor_host": "0.0.0.0",     # read-only web monitor; all interfaces, no auth
     "monitor_port": 8023,
 }
 SOCK = os.path.join(CFG["run_dir"], "vaxctl.sock")

@@ -266,3 +266,25 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     That's the next milestone. See PORTING.md §18 for the full writeup, every individual
     fix, and the remaining open items (window size, `PTD$CANCEL`, real exit-status
     propagation, write-retry busy loop, non-pty exec, an unverified `TCP_NODELAY` guess).
+  - **First real SSH connection attempt (2026-12-03): host key, entropy seed, and UCX
+    service all wired up and working; found the real blocker.** Generated a real RSA host
+    key (lazily, via `-R`, on first use) and seeded `vms_random.c`'s entropy file with real
+    PC-sourced entropy (`vaxctl put --binary`, local copy securely deleted, file protection
+    SYSTEM/owner-only) - both per the designs in PORTING.md sections 12/18. Registered a
+    UCX (TCP/IP Services) auxiliary-server entry (`DROPBEAR_SSH` service, port 22 → the
+    host's existing NAT port-forward 2222) spawning `DROPBEAR -i -R`. Three rounds of real
+    connection attempts each surfaced one new `#ifdef __VMS` gap (two more
+    `get_socket_address()`/`getsockname()` call sites beyond the one already fixed in
+    section 18's work; `setnonblocking()`'s `fcntl()` also failing) - fixed the same way as
+    every other VMS-specific gap in this port. **The one that doesn't have a quick fix:**
+    built a small standalone probe (swapped into the UCX service temporarily) and confirmed
+    directly that UCX's `select()` fails with `ENOTSOCK` on the auxiliary server's inherited
+    socket (fd 0/1) - plain `read()`/`write()` work fine on it, but it isn't in UCX's own
+    socket table, so `select()`/`fcntl()`/`getsockname()` all refuse to touch it. Dropbear's
+    whole event loop depends on `select()` to multiplex that one descriptor with everything
+    else (channels, the pty self-pipe, the signal pipe) - this needs the same kind of
+    AST/$QIO-driven self-pipe treatment already built for the pty (sections 16-17), applied
+    to the main connection instead, which is new research and its own phase, not a small
+    follow-on fix. See PORTING.md section 19 for the full writeup, the exact errnos
+    measured, and the two DCL/UCX mechanics found along the way (foreign-command argument
+    case-downcasing, `UCX SET SERVICE`'s all-qualifiers-together requirement).
