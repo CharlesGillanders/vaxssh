@@ -223,3 +223,23 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     explicit `vaxctl send --ctrl Z` to end it. See PORTING.md §16 for the full writeup.
   - **`vaxctl` monitor now also shows `put`/`get` file transfers** in the activity panel
     (best-effort: they bypass the daemon, so transfers still work if it isn't running).
+  - **PTY mechanism wired into Dropbear's real session code (2026-12-03), source-level,
+    not yet built on the VAX.** New `dropbear/vms/vms_pty.c`/`.h` generalizes
+    `pty_probe3.c` into a reusable, multi-instance handle (ring buffer for reads with real
+    backpressure, single in-flight `PTD$WRITE` tracked by its own completion AST).
+    `svr-chansession.c` (`#ifdef __VMS`): `ptycommand()` has **no `fork()` at all** -
+    `vms_pty_start()`'s `SYS$CREPRC` spawns LOGINOUT as a genuinely separate process,
+    simpler than the Unix path; `sesscheckclose()` gets a VMS branch synthesizing a
+    nominal exit status from `vms_pty_is_eof()` since there's no `waitpid`/`SIGCHLD` on
+    VMS; `noptycommand` (exec without a pty) stays unimplemented - out of scope, this
+    port targets interactive shell access. `common-channel.c`: only the two spots that
+    call `read()`/`write()` directly on a channel's fd needed `#ifdef __VMS` branches to
+    `vms_pty_read()`/`vms_pty_write()` - `select()`/`FD_SET` machinery needed **no
+    changes**, since the self-pipe is a real fd. Linux build rebuilt clean after every
+    change (`#ifdef __VMS` keeps that path untouched). **Honest scope:** this is reviewed
+    source, not a running server - no full Dropbear server has been built on the VAX at
+    all yet (only `CRYPTO.OLB` and standalone probes have); compiling the other ~50
+    server source files with DEC C and linking against `CRYPTO.OLB` + `vms_pty.c` is a
+    separate, substantial next phase. See PORTING.md §17 for the full writeup and the
+    rest of what's still open (window size, `PTD$CANCEL`, real exit-status propagation,
+    a write-retry busy-loop inefficiency, non-pty exec).
