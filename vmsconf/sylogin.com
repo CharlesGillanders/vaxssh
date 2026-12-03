@@ -125,15 +125,21 @@ $   ! For MicroVAX systems only, use the command MOUNT/NOASSIST.
 $   MOU*NT :== MOUNT/NOASSIST
 $ EndIf
 $
-$!    =======  =================  ===========   
-$!     A D D    C O M M A N D S    B E L O W    
-$!    =======  =================  ===========   
+$!    =======  =================  ===========
+$!     A D D    C O M M A N D S    B E L O W
+$!    =======  =================  ===========
 $
+$! vaxssh: VMS Dropbear SSH port's listener. Runs from here, not
+$! SYSTARTUP_VMS.COM, because of a kernel-mode busy-loop found only when
+$! launched from SYSTARTUP_VMS.COM's own process context (PORTING.md
+$! section 27). Triggered by the first login after boot (vaxctl's own
+$! automatic SYSTEM login satisfies this); DROPBEAR_STARTUP.COM's own
+$! DROPBEAR_SSH_STARTED guard keeps it from respawning on every login.
+$ IF F$SEARCH("DUA1:[DB.ETC]DROPBEAR_STARTUP.COM") .NES. "" THEN @DUA1:[DB.ETC]DROPBEAR_STARTUP.COM
 $
-$
-$!    =======  =================  ===========   
+$!    =======  =================  ===========
 $!     A D D    C O M M A N D S    A B O V E
-$!    =======  =================  ===========   
+$!    =======  =================  ===========
 $
 $
 $! Fall through...

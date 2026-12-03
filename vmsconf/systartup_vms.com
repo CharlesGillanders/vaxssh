@@ -414,8 +414,8 @@ $! vaxsim: GNU C 2.7.1 (gcc-vms) on DATA1 - system-wide GNU_CC* logicals.
 $! Must come after DATA1 is mounted. See vaxsim/CLAUDE.md.
 $ IF F$SEARCH("DUA1:[GNU_CC]GCC_STARTUP.COM") .NES. "" THEN @DUA1:[GNU_CC]GCC_STARTUP.COM
 $!
-$! vaxssh: VMS Dropbear SSH port - entropy seed logical + persistent listener.
-$! Must come after DATA1 is mounted. See dropbear/vms/PORTING.md section 20
-$! and dropbear/vms/USAGE.md.
-$ IF F$SEARCH("DUA1:[DB.ETC]DROPBEAR_STARTUP.COM") .NES. "" THEN @DUA1:[DB.ETC]DROPBEAR_STARTUP.COM
+$! vaxssh: VMS Dropbear SSH port's listener hook moved to SYLOGIN.COM
+$! (2026-12-03) - calling it from here caused a genuine kernel-mode
+$! busy-loop, never reproduced interactively. See dropbear/vms/PORTING.md
+$! section 27 and vmsconf/sylogin.com.
 $ EXIT

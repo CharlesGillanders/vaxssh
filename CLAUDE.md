@@ -413,3 +413,48 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     (capturing `SHOW PROCESS/PRIVILEGE`/`QUOTA`/`F$GETJPI` from inside
     `DROPBEAR_STARTUP.COM` itself on a real reboot, to compare directly against the same
     commands run interactively).
+  - **Two more theories tested: privileges match, disk-rebuild state REFUTED
+    (2026-12-03).** Captured `SHOW PROCESS/PRIVILEGE`/`QUOTA`/`F$GETJPI` from inside
+    `DROPBEAR_STARTUP.COM` itself (written to a file before the `SPAWN`, so readable via
+    FTP even once it hangs) and compared against an interactive `SYSTEM` session:
+    privileges are **identical** (full list, including `BYPASS`/`CMKRNL`/`SYSPRV`);
+    quotas differ somewhat (`FILLM` 91 vs 300, `TQLM` 7 vs 30, `PRCLM` 8 vs 10) but nowhere
+    near exhausted - no smoking gun there. Separately, a sharp catch from Charles: every
+    boot-time reproduction so far had followed a `stop --force` (needed to recover from
+    the *previous* hang), so `DATA1`/`DATA2` always showed `%MOUNT-I-REBUILD` - a real,
+    previously-uncontrolled confound, since the working interactive tests never showed
+    that message. Tested directly: did a genuinely clean `vaxctl stop`, confirmed
+    `DATA1`/`DATA2` mounted with **no** rebuild message across two boots, then uploaded
+    the `SPAWN`-enabled file and did one more clean stop + boot. **Same busy-loop anyway**
+    (identical CPU/I-O signature) on a provably clean mount - the disk-rebuild-state
+    theory is refuted too. Also cost real time to a self-inflicted mistake worth
+    remembering: `vaxctl put` issued immediately after `stop`/`start`, before FTP was
+    actually back up, fails with `"Connection refused"` on stderr - easy to miss, and the
+    *previous* file version silently stays in effect for that whole boot. Always verify an
+    upload landed (`get` it back, `diff`) before trusting the next boot to use it. See
+    PORTING.md section 26 for the full writeup and what's still open (the `.<start>`
+    account name and `MODE=OTHER` process state inside `SYSTARTUP_VMS.COM`'s own process
+    remain the most distinctive, not-yet-investigated leads).
+  - **Timing refuted too; a working SYLOGIN.COM-based workaround found (2026-12-03).**
+    Tested the last remaining theory (something UCX-internal not yet settled at that exact
+    point in boot) by inserting a 30-second `WAIT` plus console breadcrumbs before the
+    `SPAWN` - two independent runs both showed the `WAIT` elapsing exactly 30.00s and
+    `SPAWN` returning normally ~0.2s later, followed by the identical busy-loop regardless.
+    Timing is not the cause either. With every theory about *why* refuted except "something
+    about `SYSTARTUP_VMS.COM`'s own process identity," the practical fix is to stop running
+    the `SPAWN` from that context at all: moved the hook from `SYSTARTUP_VMS.COM` to
+    `SYLOGIN.COM` (which already has precedent here, the `GCC` symbol), guarded to fire only
+    once per boot. Interactive `SPAWN` has been directly proven healthy repeatedly, and
+    `vaxctl start`'s own automatic `SYSTEM` login satisfies "first login after boot," so
+    this is still effectively automatic. **Verified end to end across a real `vaxctl
+    stop`/`start` cycle:** listener comes up healthy on its own, serves a real SSH
+    connection, and loops back ready for the next one - zero manual intervention anywhere.
+    Also found a genuinely new, separate, NOT YET investigated bug during a real human
+    login test: typing an actual username at the real `Username:` prompt (not an unattended
+    client, not a synthetic probe write - the first time this port has ever seen live
+    interactive keystrokes) hung the session with no echo, and `LOGINOUT` appears to have
+    already exited; because this port serves one connection at a time, the stuck session
+    also blocked a second connection attempt until the listener was restarted. Candidates:
+    the already-known-missing window-size/`IO$_SETMODE` support, or a bug in the live
+    AST-driven pty read/write path that only a real keystroke stream exercises. See
+    PORTING.md section 27 for the full writeup of both findings.
