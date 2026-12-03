@@ -341,3 +341,13 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     writeup and what's still open (everything from sections 17-20 not touched here, plus
     a real login carried all the way through - which needs the account's own password,
     never this port's to type).
+  - **Listener restart made permanent (2026-12-03).** `DROPBEAR_STARTUP.COM` +
+    `DROPBEAR_LISTEN_LOOP.COM` wire the `DBRANDOM_SEED` logical and the `NON_INETD_MODE`
+    listener into `SYSTARTUP_VMS.COM` (mirroring the existing `GNU_CC` hook), so a
+    connection no longer needs a manual `DROPBEAR -F -R` re-run afterward. Verified on the
+    real VAX: the loop served two sequential SSH connections back to back, same process,
+    no manual intervention between them. Also added `dropbear/vms/USAGE.md`, a practical
+    build/start/connect walkthrough for the port as it stands today. See PORTING.md
+    section 22 for the full writeup and what's still open (a clean reboot-cycle test, plus
+    everything else listed in section 21's "Still open" besides the two items this one
+    closes).
