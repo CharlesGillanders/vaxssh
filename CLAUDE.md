@@ -344,10 +344,31 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
   - **Listener restart made permanent (2026-12-03).** `DROPBEAR_STARTUP.COM` +
     `DROPBEAR_LISTEN_LOOP.COM` wire the `DBRANDOM_SEED` logical and the `NON_INETD_MODE`
     listener into `SYSTARTUP_VMS.COM` (mirroring the existing `GNU_CC` hook), so a
-    connection no longer needs a manual `DROPBEAR -F -R` re-run afterward. Verified on the
-    real VAX: the loop served two sequential SSH connections back to back, same process,
-    no manual intervention between them. Also added `dropbear/vms/USAGE.md`, a practical
-    build/start/connect walkthrough for the port as it stands today. See PORTING.md
-    section 22 for the full writeup and what's still open (a clean reboot-cycle test, plus
-    everything else listed in section 21's "Still open" besides the two items this one
-    closes).
+    connection no longer needs a manual `DROPBEAR -F -R` re-run afterward. Verified
+    *interactively* on the real VAX: the loop served two sequential SSH connections back
+    to back, same process, no manual intervention between them. Also added
+    `dropbear/vms/USAGE.md`, a practical build/start/connect walkthrough for the port as
+    it stands today. See PORTING.md section 22 for the full writeup.
+  - **Listener auto-start DISABLED again (2026-12-03) - a real reboot cycle found two more
+    bugs interactive testing never exercised.** (1) `SPAWN` without `/INPUT`/`/OUTPUT`
+    shares the console with the never-exiting listener subprocess, wedging the whole boot
+    solid (confirmed: no further console output ever, pressing Return did nothing;
+    recovered only via `vaxctl stop --force`) - fixed by redirecting both streams away
+    from the console. (2) With that fixed, boot-time `SPAWN` still hits a genuine CPU
+    busy-loop - confirmed via the same method section 20 used for its own busy-loop bug:
+    sustained high CPU (`ps`) alongside completely flat host-level disk I/O byte counters
+    (`/proc/<pid>/io`), the signature of a spin with no real work, not a slow rebuild and
+    not something waiting on input. Root cause not yet found - plausibly something about
+    the restricted process context a detached `SPAWN` gets at this exact point in
+    `SYSTARTUP_VMS.COM`, not reproduced by any interactive test so far. **Fix applied for
+    now: the `SPAWN` line in `DROPBEAR_STARTUP.COM` is commented out** - only the
+    `DBRANDOM_SEED` logical runs automatically at boot. Verified: a full `vaxctl
+    stop`/`start` cycle with this disabled completes cleanly all the way to
+    `session_initialised: True`/`ready: True`, confirming the rest of this port's
+    boot-time changes are solid and the busy-loop really is the listener, nothing else.
+    Also found and reused along the way: FTP (`vaxctl put`/`get`) stayed responsive
+    through *both* the console wedge and the CPU busy-loop, letting a fixed/disabled file
+    be uploaded to the still-running (broken) instance before force-stopping it - no race
+    against boot timing needed for the next attempt. See PORTING.md section 23 for the
+    full writeup and what's still open (bug 2's actual root cause and fix, then
+    re-verifying the persistent listener across a real reboot cycle again).
