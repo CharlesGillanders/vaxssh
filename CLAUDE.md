@@ -532,3 +532,24 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     remaining mystery toward Open SIMH's own terminal/timing emulation rather than a
     general VMS/`FTDRIVER` limitation - not confirmable without SIMH-internals or real-
     hardware access. See PORTING.md section 33.
+  - **Actually tested the SIMH hypothesis (user's suggestion), refuted it, and found two
+    real bugs in dropbear's own code (2026-12-04).** Built `pty_probe4.c`/`pty_probe5.c` -
+    completely standalone, no dropbear code at all, same `PTD$` calls `vms_pty.c` uses -
+    and fed them trickled single-character input the same way. **No stall at all**, every
+    time, even spawned detached exactly like `DROPBEAR_SSH` runs. Conclusively refutes
+    section 33's "SIMH/VMS driver timing" theory - the bug is in dropbear's own event-loop
+    integration. Found it: `SHOW SYSTEM` live during a hang showed `DROPBEAR_SSH` in state
+    `COM` (wants CPU, not blocked) with CPU climbing continuously - a genuine busy-loop
+    starving the newly-spawned `LOGINOUT` of scheduling. Root cause: `setchannelfds()`
+    never checked `vms_pty_write()`'s own busy state before marking the self-pipe
+    writable (fixed: `vms_pty_write_ready()`). Bigger find: `vms_pty_write_ast()`'s
+    signal on *every* write completion (not just when echo arrived) produces an expected,
+    documented `EAGAIN` from `vms_pty_read()` - but generic pre-VMS-port code in
+    `send_msg_channel_data()` treated any `EAGAIN` after `select()` said readable as "the
+    connection is dying" and permanently closed the channel's read side on the very first
+    keystroke. That's the real explanation for "hangs with no echo" all the way back to
+    section 27. Fixed (don't close on a `vms_pty` channel's `EAGAIN`) and verified: a slow
+    login now gets real server text through instead of silence. Also spent real effort
+    isolating an apparent fast-path regression during verification - turned out, after
+    disabling both fixes and reproducing the exact same failure, to be pre-existing
+    non-determinism, not caused by today's changes. See PORTING.md sections 34-36.
