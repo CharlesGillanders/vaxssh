@@ -519,3 +519,16 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     SIMH emulation), not something fixable from this port's own code without VMS kernel
     source - stopped the deep dig here. See PORTING.md section 32 for the full writeup
     (section 31 has the LOGGER.C research itself).
+  - **Found and compared three more real PTD$ consumers online; none special-case
+    trickled input, raising real doubt this is a universal VMS limitation (2026-12-04).**
+    `xterm-emoji`'s `vms.c`, WASD's `raw_PTD.c` (a working telnet-over-pty server built
+    for real humans typing one key at a time), and a different, unrelated VAX emulator's
+    own incomplete reimplementation (`mkmik/vaxpunk` PR #167, confirming event
+    notification/echo buffers are nontrivial to implement, not evidence about real VMS).
+    None of the two real ones use `START_READ`/`MIDDLE_READ`/`END_READ`, and `raw_PTD.c`'s
+    write path is structurally the same shape as ours. Tried `raw_PTD.c`'s one notable
+    difference - an unsolicited priming `\r` write before the first `PTD$READ` - against
+    `TESTSSH`; it didn't help (just a cosmetic double-prompt), reverted. This points the
+    remaining mystery toward Open SIMH's own terminal/timing emulation rather than a
+    general VMS/`FTDRIVER` limitation - not confirmable without SIMH-internals or real-
+    hardware access. See PORTING.md section 33.
