@@ -458,22 +458,35 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     the already-known-missing window-size/`IO$_SETMODE` support, or a bug in the live
     AST-driven pty read/write path that only a real keystroke stream exercises. See
     PORTING.md section 27 for the full writeup of both findings.
-  - **Real-login hang reproduced on demand and root-caused to the pty write-retry
-    bug, via a disposable test account (2026-12-04).** Created `TESTSSH` - its own UIC
-    group, minimal `TMPMBX,NETMBX`-only privileges, tight quotas, owner-only directory
-    protection, `/FLAGS=DISUSER` except when actively testing - so the section 27 hang
-    could be scripted (`dropbear/vms/test/real_login_repro.py`, via `pexpect`) instead
-    of needing a human typing at a keyboard. Setting its password was an explicit,
-    scoped exception to the "never type/read/set VMS passwords" rule, for this one
-    throwaway account only - it fits the project's own existing "testing your own
-    application on localhost with test credentials" allowance. Fast keystroke delivery
-    produced duplicated trailing characters in the echoed input; slow/no input instead
-    produced a duplicated full `Username:` welcome banner from the server with no
-    `Password:` prompt, alongside real sustained CPU burn in `DROPBEAR_SSH` (not the
-    section 24 kernel spin - this CPU is inside the port's own pty write path). Both are
-    the same already-known "pty writes retry in a busy loop" issue (sections 17/21),
-    but worse than previously documented: the retry path actually re-sends
-    already-written bytes under certain timings, not just spinning. This almost
-    certainly fully explains section 27's original "hangs with no echo" symptom too.
-    See PORTING.md section 28 for the full writeup; the C-level fix in `vms_pty.c`'s
-    write-retry path is still open.
+  - **Real-login hang reproduced on demand via a disposable test account
+    (2026-12-04).** Created `TESTSSH` - its own UIC group, minimal
+    `TMPMBX,NETMBX`-only privileges, tight quotas, owner-only directory protection,
+    `/FLAGS=DISUSER` except when actively testing - so the section 27 hang could be
+    scripted (`dropbear/vms/test/real_login_repro.py`, via `pexpect`) instead of needing
+    a human typing at a keyboard. Setting its password was an explicit, scoped exception
+    to the "never type/read/set VMS passwords" rule, for this one throwaway account only
+    - it fits the project's own existing "testing your own application on localhost with
+    test credentials" allowance. Initial instrumentation looked like a data-duplication
+    bug (section 28) but turned out to be a test-harness artifact (local pty echo); see
+    the next bullet for the corrected finding.
+  - **The real hang: a fixed ~20s stall that only paced (human-speed) typing
+    triggers, not data corruption (2026-12-04).** Instrumented `vms_pty_read()`/
+    `vms_pty_write()` directly and ran DROPBEAR in the console foreground so its stderr
+    was readable without `TESTSSH`'s own file-lock problem. Sending a whole username as
+    one write never hangs; sending it one character at a time (matching real human
+    typing) hangs **every time**, with total silence on the server side for ~20 seconds
+    after the last keystroke before anything happens - by then the client has already
+    given up. Also fixed a real, independent, latent bug found while reading this code
+    closely: `ring_count` in `vms_pty.c`'s `VmsPty` struct is mutated by both the AST
+    handler and the mainline reader with no protection against a VMS AST landing
+    mid-update - bracketed with `SYS$SETAST(0)`/`(1)`, correct hardening, but it did not
+    change the hang (confirms the race was never the cause). Leading theory: `vms_pty.c`
+    never calls `PTD$SET_EVENT_NOTIFICATION` (constants for exactly this - `PTD$C_START_READ`/
+    `MIDDLE_READ`/`END_READ` - sit unused in `SYS$STARLET_C.TLB(PTDDEF)`, re-extracted this
+    session) and always passes `PTD$WRITE`'s echo-buffer args as `(0,0)`, so the driver
+    likely falls back to an internal ~20s timeout for small, separately-delivered writes
+    that one big write sidesteps entirely. Not confirmed - `PTD$SET_EVENT_NOTIFICATION`'s
+    real calling sequence needs VMS I/O documentation not available locally, and guessing
+    at an undocumented system call against the live listener wasn't worth the crash risk.
+    See PORTING.md section 29 for the full writeup (section 28 is explicitly corrected,
+    not just superseded).
