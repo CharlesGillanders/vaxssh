@@ -553,3 +553,19 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     isolating an apparent fast-path regression during verification - turned out, after
     disabling both fixes and reproducing the exact same failure, to be pre-existing
     non-determinism, not caused by today's changes. See PORTING.md sections 34-36.
+  - **Did a real end-to-end login+logout test (user asked directly) and found/fixed a
+    fourth real bug: every PTD$WRITE loses its first ~4 bytes (2026-12-04).** Confirmed
+    directly via `PTD$READ`'s own `io->count` (not an indexing bug in this file): an
+    8-byte write of `"TESTSSH\r"` only ever reports 5 bytes of echo. Not cosmetic - the
+    actual submitted line is also short those bytes, explaining every fast-path
+    `"User authorization failure"` back to section 28, even with correct credentials. A
+    separate priming write before the real data didn't help (the whole priming write
+    itself got swallowed); prefixing the real data with disposable padding bytes *inside
+    the same `PTD$WRITE` call* did - confirmed the real username/password now survive
+    completely intact. Fixed permanently in `vms_pty_write()` (`WRITE_PAD_LEN`, 4 bytes),
+    transparent to all callers. Verified with the unmodified `real_login_repro.py`: clean,
+    untruncated echo every time now. Still not a complete login though - surfaced a
+    different, pre-existing bug (present in section 28's very first test too, just
+    previously masked): VMS immediately fails with `"User authorization failure"` right
+    after ANY field is cleanly submitted, with zero further input, no timeout involved.
+    See PORTING.md section 37.
