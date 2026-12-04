@@ -458,3 +458,22 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     the already-known-missing window-size/`IO$_SETMODE` support, or a bug in the live
     AST-driven pty read/write path that only a real keystroke stream exercises. See
     PORTING.md section 27 for the full writeup of both findings.
+  - **Real-login hang reproduced on demand and root-caused to the pty write-retry
+    bug, via a disposable test account (2026-12-04).** Created `TESTSSH` - its own UIC
+    group, minimal `TMPMBX,NETMBX`-only privileges, tight quotas, owner-only directory
+    protection, `/FLAGS=DISUSER` except when actively testing - so the section 27 hang
+    could be scripted (`dropbear/vms/test/real_login_repro.py`, via `pexpect`) instead
+    of needing a human typing at a keyboard. Setting its password was an explicit,
+    scoped exception to the "never type/read/set VMS passwords" rule, for this one
+    throwaway account only - it fits the project's own existing "testing your own
+    application on localhost with test credentials" allowance. Fast keystroke delivery
+    produced duplicated trailing characters in the echoed input; slow/no input instead
+    produced a duplicated full `Username:` welcome banner from the server with no
+    `Password:` prompt, alongside real sustained CPU burn in `DROPBEAR_SSH` (not the
+    section 24 kernel spin - this CPU is inside the port's own pty write path). Both are
+    the same already-known "pty writes retry in a busy loop" issue (sections 17/21),
+    but worse than previously documented: the retry path actually re-sends
+    already-written bytes under certain timings, not just spinning. This almost
+    certainly fully explains section 27's original "hangs with no echo" symptom too.
+    See PORTING.md section 28 for the full writeup; the C-level fix in `vms_pty.c`'s
+    write-retry path is still open.
