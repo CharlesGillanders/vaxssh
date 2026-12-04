@@ -569,3 +569,21 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     previously masked): VMS immediately fails with `"User authorization failure"` right
     after ANY field is cleanly submitted, with zero further input, no timeout involved.
     See PORTING.md section 37.
+  - **User asked to keep working until a complete sign-in works; root-caused the
+    Password-failure cycle as two bugs, a real login now succeeds, final DCL-prompt
+    stall still open (2026-12-04).** Verified via telnet (bypassing PTD$ entirely) that
+    the account/credentials were always correct, isolating the bug to the PTD$ path.
+    Bug A: built a dropbear-free standalone probe (`probes_pty/pty_probe6.c`) proving
+    `LOGINOUT`'s password-field read doesn't wait for async-delivered input - only data
+    already in the type-ahead buffer *before* the read is issued is seen; pre-staging
+    the password (sending it before `Password:` even appears) reached a genuine success
+    banner. Bug B: `PTD$CREATE`'s characteristics argument was always `0, 0`, creating an
+    invalid (`class=type=width=page=0`) terminal - fixed in `vms_pty.c` with a real
+    characteristics block (modeled on xterm's VMS port, `vms.c`). Both are real fixes,
+    now in `vms_pty.c`. **Still open**: even fixed, `DCL` starts after login but never
+    prints its `$` prompt. Ruled out by direct test: `SYLOGIN.COM`, missing `LOGIN.COM`,
+    three characteristics variants (byte-verified), the `SYS$CREPRC` error channel, and
+    `PTD$SET_EVENT_NOTIFICATION` for all four of xterm's event types (with the real
+    `$PTDDEF` values from `dropbear/vms/test/PTDDEF.H`, after an initial guessed-value
+    pass gave a false "no effect" result - corrected and retested). See PORTING.md
+    section 38 for full detail and what's not yet tried.
