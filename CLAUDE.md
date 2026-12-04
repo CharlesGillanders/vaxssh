@@ -502,3 +502,20 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     reasonable thing to try but not expected to explain the ~20s stall. That stall's real
     mechanism is still not found - not documented anywhere in this manual chapter. See
     PORTING.md section 30.
+  - **Implemented write-with-echo (DEC's own `SYS$EXAMPLES:LOGGER.C` pattern), tested
+    it, and found the real mechanism and its name (2026-12-04).** `LOGGER.C`'s
+    `kbd_read_ast()` solves our exact sub-problem (feeding a pty one character at a
+    time) and always supplies `PTD$WRITE`'s echo buffer for it - implemented the same
+    in `vms_pty.c` (a third `echo_stage` staging buffer, drained into the same ring the
+    read side feeds). Correct, kept - but tested against `TESTSSH` and it does **not**
+    fix the hang: the driver reports zero bytes echoed on every individual write
+    regardless. Found the real number's name via `SYSGEN SHOW /ALL`: `LGI_RETRY_TMO`,
+    exactly 20 (seconds) by default - VMS's own login-attempt timeout. Confirmed
+    directly (not just inferred) by logging `PTD$C_START_READ`/`MIDDLE_READ`/`END_READ`:
+    `LOGINOUT`'s single read for the username field starts once, sits through all eight
+    of our successful individual writes with zero further read/write activity, and only
+    completes 20.0s after the last write, via its own timeout - never re-woken by the
+    trickled input. This is a genuine VMS pseudoterminal driver timing gap (or its Open
+    SIMH emulation), not something fixable from this port's own code without VMS kernel
+    source - stopped the deep dig here. See PORTING.md section 32 for the full writeup
+    (section 31 has the LOGGER.C research itself).
