@@ -490,3 +490,15 @@ $V stop                  # clean VMS SHUTDOWN, then quit SIMH (~15 s)
     at an undocumented system call against the live listener wasn't worth the crash risk.
     See PORTING.md section 29 for the full writeup (section 28 is explicitly corrected,
     not just superseded).
+  - **Found the real `PTD$SET_EVENT_NOTIFICATION`/`PTD$WRITE` calling conventions
+    (2026-12-04)**, via a readable `odl.sysworks.biz` mirror of the OpenVMS I/O User's
+    Reference Manual (the official docs.vmssoftware.com site truncates before reaching
+    this chapter for automated fetches). Confirms the exact argument shapes section 12
+    only guessed at - but also shows `PTD$C_START_READ`/`MIDDLE_READ`/`END_READ` are pure
+    notifications with no character data, so wiring up event notification (section 29's
+    theory) wouldn't actually deliver the missing echo. The manual's own mechanism for
+    that is `PTD$WRITE`'s `echobuf`/`echobuf_len`, which `vms_pty.c` has always passed as
+    `(0,0)` - documented purely as an efficiency win, not as fixing a hang, so it's a
+    reasonable thing to try but not expected to explain the ~20s stall. That stall's real
+    mechanism is still not found - not documented anywhere in this manual chapter. See
+    PORTING.md section 30.
